@@ -81,18 +81,20 @@ at the bottom of the sidebar.
 Tab titles show what is running — `python`, `htop`, `vim` — and the current directory while the shell is
 idle. Hover over a tab for its full title.
 
-### Tunnels and port forwarding
+### Persistent commands: tunnels, port forwarding and more
 
-Open the **Tunnels** tab (the first tab, with the ⇄ icon) and click **New tunnel**:
+Open the **Persistent commands** tab (the first tab, with the ⇄ icon) and click **New**:
 
 | Type | Runs | Example |
 |---|---|---|
 | Local forward | `ssh -L` | `localhost:8888` on your machine → the server's `localhost:8888` (e.g. Jupyter) |
 | Remote forward | `ssh -R` | the server's port 9000 → `localhost:3000` on your machine |
-| Custom command | anything | `autossh …`, `cloudflared …`, or your own `ssh` one-liner |
+| Custom command | anything | `autossh …`, `cloudflared …`, your own `ssh` one-liner, or a local `npm run dev` |
 
-The editor shows the exact command that will run. In custom commands, `{host}` is replaced with the selected
-host. For `ssh` commands sshy drops `-f` (it has to own the process to supervise it), adds `-N` when there is
+The editor shows the exact command that will run. Custom commands run on this computer, with no shell in between
+(use `sh -c '…'` for pipes or `cd`); leave the host empty for a purely local command — it is listed under
+**This computer** and, unlike tunnels, is not restarted after the system wakes up. Otherwise `{host}` is
+replaced with the selected host. For `ssh` commands sshy drops `-f` (it has to own the process to supervise it), adds `-N` when there is
 no remote command, and adds keep-alive and fail-fast options unless you set them yourself — so an existing
 `ssh -f -N -L 8888:localhost:8888 myhost` can be pasted as is.
 
@@ -134,7 +136,8 @@ shell).
 | New terminal tab | `Mod+T` |
 | Close tab | `Mod+W` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
-| Jump to tab (1 = Tunnels, 9 = last) | `Mod+1` … `Mod+9` |
+| Jump to tab (1 = Persistent commands, 9 = last) | `Mod+1` … `Mod+9` |
+| Larger / smaller / default font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`⌘` on macOS) |
 | Copy / paste (Windows, Linux) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Copy / paste (macOS) | `⌘C` / `⌘V` |
 | Start / end of line (macOS) | `⌘←` / `⌘→` |

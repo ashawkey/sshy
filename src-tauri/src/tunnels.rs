@@ -132,6 +132,8 @@ fn kill_orphans(entries: &HashMap<String, PidEntry>) {
         let Ok(out) = out else { continue };
         if String::from_utf8_lossy(&out.stdout).trim() == e.cmd {
             unsafe {
+                // Children lead their own process group (see `supervise`).
+                libc::kill(-(e.pid as i32), libc::SIGTERM);
                 libc::kill(e.pid as i32, libc::SIGTERM);
             }
         }
@@ -140,6 +142,17 @@ fn kill_orphans(entries: &HashMap<String, PidEntry>) {
 
 #[cfg(not(unix))]
 fn kill_orphans(_entries: &HashMap<String, PidEntry>) {}
+
+/// Stop a child and whatever it started (e.g. `npm run dev` → node): on Unix
+/// each child leads its own process group, which gets SIGTERM first.
+fn kill_child(c: &mut Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(c.id() as i32), libc::SIGTERM);
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
 
 const BACKOFF: [u64; 6] = [1, 2, 5, 10, 20, 30];
 const MAX_LOG_LINES: usize = 200;
@@ -306,6 +319,9 @@ pub fn build_command(def: &TunnelDef) -> Result<(String, Vec<String>), String> {
             if raw.is_empty() {
                 return Err("command is required".into());
             }
+            if host.is_empty() && raw.contains("{host}") {
+                return Err("{host} is used but no host is set".into());
+            }
             let replaced = raw.replace("{host}", &host);
             let mut parts = shlex::split(&replaced).ok_or("could not parse command (unbalanced quotes?)")?;
             if parts.is_empty() {
@@ -342,6 +358,12 @@ pub fn preview(def: &TunnelDef) -> Result<String, String> {
         .map(|s| shell_quote(s))
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+/// Whether the command talks to a server, so that it must be restarted after
+/// a wake-up. Host-less local commands (a dev server, …) keep running.
+fn uses_network(def: &TunnelDef) -> bool {
+    !def.host.trim().is_empty() || build_command(def).is_ok_and(|(p, _)| is_ssh(&p))
 }
 
 /// Reject self-dependencies and cycles (A after B after A), which would wait forever.
@@ -484,7 +506,12 @@ impl TunnelManager {
                 TunnelKind::Local => format!("L {}", def.listen_port.unwrap_or(0)),
                 TunnelKind::Remote => format!("R {}", def.listen_port.unwrap_or(0)),
                 TunnelKind::Dynamic => format!("SOCKS {}", def.listen_port.unwrap_or(0)),
-                TunnelKind::Custom => "command".into(),
+                TunnelKind::Custom => def
+                    .command
+                    .as_deref()
+                    .and_then(|c| shlex::split(c)?.into_iter().next())
+                    .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(&p).to_string())
+                    .unwrap_or_else(|| "command".into()),
             };
         }
         let restart;
@@ -551,10 +578,13 @@ impl TunnelManager {
     /// Called after the system wakes up: existing TCP connections are most
     /// likely dead, so kill and restart every active tunnel immediately.
     pub fn on_resume(&self) {
-        let mut st = self.state.lock().unwrap();
-        for r in st.rt.values_mut() {
-            if r.status.state != "stopped" && r.status.state != "error" {
-                r.kick = true;
+        let mut guard = self.state.lock().unwrap();
+        let st = &mut *guard;
+        for d in st.defs.iter().filter(|d| uses_network(d)) {
+            if let Some(r) = st.rt.get_mut(&d.id) {
+                if r.status.state != "stopped" && r.status.state != "error" {
+                    r.kick = true;
+                }
             }
         }
     }
@@ -564,8 +594,7 @@ impl TunnelManager {
         for r in st.rt.values_mut() {
             r.generation += 1;
             if let Some(mut c) = r.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                kill_child(&mut c);
             }
         }
         let _ = std::fs::remove_file(self.path.with_file_name("tunnel-pids.json"));
@@ -577,8 +606,7 @@ impl TunnelManager {
             let Some(r) = st.rt.get_mut(id) else { return };
             r.generation += 1;
             if let Some(mut c) = r.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                kill_child(&mut c);
             }
             r.status = TunnelStatus::stopped(id);
             r.status.clone()
@@ -622,8 +650,7 @@ impl TunnelManager {
             let Some(r) = st.rt.get_mut(id) else { return };
             r.generation += 1;
             if let Some(mut c) = r.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+                kill_child(&mut c);
             }
             r.kick = false;
             r.status.restarts = 0;
@@ -728,8 +755,13 @@ impl TunnelManager {
             let mut cmd = Command::new(&program);
             cmd.args(&args)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0); // so kill_child reaches its children too
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -779,15 +811,28 @@ impl TunnelManager {
                             }
                         });
                     }
+                    // stdout only goes to the log (local programs print there);
+                    // stderr's last line is what explains an exit.
+                    if let Some(stdout) = child.stdout.take() {
+                        let this = self.clone();
+                        let id = id.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                let line = line.trim_end().to_string();
+                                if !line.is_empty() {
+                                    this.log(&id, line);
+                                }
+                            }
+                        });
+                    }
                     {
                         let mut st = self.state.lock().unwrap();
                         let Some(r) = st.rt.get_mut(&id) else {
-                            let _ = child.kill();
+                            kill_child(&mut child);
                             return;
                         };
                         if r.generation != gen {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_child(&mut child);
                             return;
                         }
                         r.child = Some(child);
@@ -817,8 +862,7 @@ impl TunnelManager {
                             if r.kick {
                                 r.kick = false;
                                 if let Some(mut c) = r.child.take() {
-                                    let _ = c.kill();
-                                    let _ = c.wait();
+                                    kill_child(&mut c);
                                 }
                                 backoff_idx = 0;
                                 Some(RESTARTED.to_string())
@@ -996,5 +1040,21 @@ mod tests {
         let (_, a) = build_command(&c).unwrap();
         assert!(a.ends_with(&s(&["-N", "-D", "1080", "gpu"])));
         assert!(!a.contains(&"-f".to_string()));
+    }
+
+    #[test]
+    fn local_commands_need_no_host() {
+        let mut c = def(TunnelKind::Custom);
+        c.host = "".into();
+        c.command = Some("python3 -m http.server 8000".into());
+        let (p, a) = build_command(&c).unwrap();
+        assert_eq!(p, "python3");
+        assert_eq!(a, s(&["-m", "http.server", "8000"]));
+        assert!(!uses_network(&c));
+        c.command = Some("ssh -N -D 1080 {host}".into());
+        assert!(build_command(&c).is_err()); // {host} without a host
+        c.command = Some("ssh -N -D 1080 bastion".into());
+        assert!(uses_network(&c));
+        assert!(uses_network(&def(TunnelKind::Local)));
     }
 }

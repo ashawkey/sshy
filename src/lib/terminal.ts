@@ -161,6 +161,7 @@ export class TermSession {
     readonly id: string,
     readonly target: PtyTarget,
     private hooks: SessionHooks,
+    fontSize: number,
   ) {
     this.el = document.createElement("div");
     this.el.className = "xterm-host";
@@ -169,7 +170,7 @@ export class TermSession {
       // The Unicode 11 width table is a proposed API.
       allowProposedApi: true,
       fontFamily: mono || "monospace",
-      fontSize: 12.5,
+      fontSize,
       lineHeight: 1.15,
       cursorBlink: true,
       scrollback: 10000,
@@ -268,6 +269,13 @@ export class TermSession {
 
   refreshTheme() {
     this.term.options.theme = terminalTheme();
+  }
+
+  /** Change the font size; the grid is refitted (hidden tabs refit when shown). */
+  setFontSize(size: number) {
+    if (this.term.options.fontSize === size) return;
+    this.term.options.fontSize = size;
+    this.fitNow();
   }
 
   restoreHistory(text: string) {

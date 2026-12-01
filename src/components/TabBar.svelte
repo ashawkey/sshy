@@ -14,8 +14,8 @@
     class="tab pinned"
     class:active={app.active === TUNNELS_TAB}
     onclick={() => app.activate(TUNNELS_TAB)}
-    title="Tunnels & port forwarding"
-    aria-label="Tunnels & port forwarding"
+    title="Persistent commands"
+    aria-label="Persistent commands"
   >
     <Icon name="tunnel" size={16} />
     {#if running || troubled}

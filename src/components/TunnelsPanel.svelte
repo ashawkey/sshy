@@ -137,19 +137,20 @@
 <div class="panel">
   <header>
     <div>
-      <h2>Tunnels &amp; port forwarding</h2>
-      <p>Kept alive in the background, restarted on failure and after the system wakes up.</p>
+      <h2>Persistent commands</h2>
+      <p>Tunnels, port forwards and other commands, kept alive in the background, restarted on failure and after the system wakes up.</p>
     </div>
-    <button class="btn primary" onclick={() => newTunnel("local")}><Icon name="plus" size={14} />New tunnel</button>
+    <button class="btn primary" onclick={() => newTunnel("local")}><Icon name="plus" size={14} />New</button>
   </header>
 
   {#if !app.tunnels.length}
     <div class="empty">
       <Icon name="tunnel" size={28} />
-      <h3>No tunnels yet</h3>
+      <h3>Nothing here yet</h3>
       <p>
         Forward a remote port to <code>localhost</code> (like VS Code's port forwarding), run a SOCKS proxy with
-        <code>ssh -D</code>, or supervise any custom command. Enabled tunnels start with the app.
+        <code>ssh -D</code>, or keep any command running — on a server or on this computer. Enabled ones start with
+        the app.
       </p>
     </div>
   {/if}
@@ -157,8 +158,8 @@
   {#each groups as g (g.host)}
     <section>
       <h3>
-        <Icon name="server" size={13} />
-        {g.host || "(no host)"}
+        <Icon name={g.host ? "server" : "terminal"} size={13} />
+        {g.host || "This computer"}
         {#if g.host === currentHost}<span class="chip">current</span>{/if}
       </h3>
       <div class="rows glass">
@@ -179,7 +180,7 @@
                 <span class="name">{t.name}</span>
                 <span class="kind {t.kind}">{KIND_LABEL[t.kind]}</span>
                 {#if t.after && afterName(t.after)}
-                  <span class="after" title="Starts after this tunnel is running">after {afterName(t.after)}</span>
+                  <span class="after" title="Starts after this one is running">after {afterName(t.after)}</span>
                 {/if}
                 <span class="status {st?.state ?? 'stopped'}">
                   <span class="dot {st?.state ?? 'stopped'}"></span>{statusText(t)}
@@ -192,7 +193,7 @@
             </div>
 
             <div class="actions">
-              {#if t.kind === "local" && st?.state === "running"}
+              {#if (t.kind === "local" || (t.kind === "custom" && t.listenPort)) && st?.state === "running"}
                 <button
                   class="icon-btn"
                   title="Open http://localhost:{t.listenPort}"

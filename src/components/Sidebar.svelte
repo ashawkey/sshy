@@ -185,7 +185,7 @@
         {#if sub}<span class="sub">{sub}</span>{/if}
       </span>
       <span class="badges">
-        {#if health}<span class="tun {health}" title="tunnels"><Icon name="tunnel" size={12} /></span>{/if}
+        {#if health}<span class="tun {health}" title="persistent commands"><Icon name="tunnel" size={12} /></span>{/if}
         {#if count}
           <span
             class="count"
@@ -225,10 +225,8 @@
 {/snippet}
 
 <aside class="sidebar glass">
-  <div class="head" data-tauri-drag-region>
-    <img class="logo" src="/icon.svg" alt="" data-tauri-drag-region />
-    <span class="brand" data-tauri-drag-region>sshy</span>
-  </div>
+  <!-- macOS only: empty, draggable room for the traffic lights (hidden elsewhere). -->
+  <div class="head" data-tauri-drag-region></div>
 
   <label class="filter">
     <Icon name="search" size={14} />
@@ -270,39 +268,30 @@
     min-height: 0;
     overflow: hidden;
   }
+  /* Windows / Linux have a native title bar (with icon and name): the sidebar
+     starts with the filter. */
   .head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    /* 30px row: on macOS the traffic lights are centred on it (y = 10 + 7 + 15). */
-    min-height: 30px;
-    box-sizing: content-box;
-    padding: 12px 10px 8px 14px;
+    display: none;
   }
 
-  /* macOS: the traffic lights are placed inside this header row
-     (trafficLightPosition in tauri.conf.json: x 24..78, centred at y 32),
-     so keep the left of the row free for them. */
+  /* macOS: the traffic lights sit over the sidebar's top-left corner
+     (trafficLightPosition in tauri.conf.json: x 24..78, centred at y 32, i.e.
+     22px below the sidebar's top), so keep a draggable strip free for them. */
   :global([data-platform="macos"]) .head {
-    padding-top: 7px;
-    padding-left: 82px;
+    display: block;
+    flex: none;
+    height: 40px;
+  }
+  :global([data-platform="macos"]) .filter {
+    margin-top: 0;
   }
 
-  .logo {
-    width: 24px;
-    height: 24px;
-  }
-  .brand {
-    flex: 1;
-    font-weight: 700;
-    font-size: 16px;
-    letter-spacing: -0.01em;
-  }
   .filter {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin: 4px 10px 8px;
+    /* Top edge level with the tab bar's tabs. */
+    margin: 6px 10px 8px;
     padding: 0 8px 0 10px;
     height: 34px;
     border-radius: 11px;

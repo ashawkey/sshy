@@ -30,6 +30,7 @@ src/                        Svelte 5 frontend
   lib/command.ts            ssh tab titles: command / prompt / cwd heuristics
   lib/order.ts              sidebar reordering helpers
   lib/theme.ts              system/light/dark choice and change notifications
+  lib/fontsize.ts           terminal font size: zoom steps, clamping, persistence
 tests/                      unit tests for the pure TS modules (node --test)
 preview.html                browser harness with a mocked backend (see below)
 site/                       GitHub Pages landing page
@@ -67,8 +68,10 @@ per-spawn Tauri `Channel<PtyEvent>`:
 
 Each spawn gets a fresh id (`<tab>-<generation>`), so events from a killed pty can never reach a newer one.
 
-**`tunnels.rs` — tunnels.** A `TunnelDef` (`local` / `remote` / `dynamic` / `custom`, ports, bind address,
-`command`, `enabled`) is persisted in `tunnels.json`. `build_command` turns it into `(program, args)`; for
+**`tunnels.rs` — tunnels / persistent commands** (the UI calls them "persistent commands"). A `TunnelDef`
+(`local` / `remote` / `dynamic` / `custom`, ports, bind address, `command`, `enabled`) is persisted in
+`tunnels.json`. A `custom` def may have an empty `host`: it is a local command (shown under "This computer";
+`{host}` is then rejected). `build_command` turns it into `(program, args)`; for
 ssh commands `normalize_ssh` parses ssh's flag clusters (options that take a value are listed in
 `SSH_ARG_OPTS`), drops `-f`, adds `-N` when there is no remote command, and injects
 `ExitOnForwardFailure=yes`, `ServerAliveInterval=10`, `ServerAliveCountMax=3`, `ConnectTimeout=10` and
@@ -76,7 +79,9 @@ ssh commands `normalize_ssh` parses ssh's flag clusters (options that take a val
 
 Each enabled tunnel has a supervisor thread:
 
-- spawns the process (stdin/stdout null, stderr captured into a 200-line log; `CREATE_NO_WINDOW` on Windows);
+- spawns the process (stdin null; stdout and stderr go into a 200-line log, stderr's last line is the exit
+  reason; `CREATE_NO_WINDOW` on Windows). On Unix it leads its own process group and `kill_child` sends the
+  group SIGTERM first, so e.g. `npm run dev` doesn't leave its node child behind;
 - marks it `connecting`, then `running` once its local port accepts a TCP connection (or after 3 s when there
   is no port to probe);
 - on exit records the run's last stderr line as the reason, waits with backoff (1, 2, 5, 10, 20, 30 s; reset
@@ -91,7 +96,8 @@ self-references and cycles on save; deleting a tunnel clears references to it; a
 ignored.
 
 A `generation` counter per tunnel makes `start`/`stop` race-free: a superseded supervisor notices the
-mismatch and exits. `on_resume` sets a `kick` flag that kills and restarts active tunnels immediately.
+mismatch and exits. `on_resume` sets a `kick` flag that kills and restarts active tunnels immediately — only those that use the
+network (`uses_network`: a host is set or the program is ssh); local commands keep running.
 
 Orphan protection: on Linux children get `PR_SET_PDEATHSIG(SIGTERM)`; on all Unixes the pid and command line
 of every child go to `tunnel-pids.json`, and on startup any process whose pid *and* command line still match
@@ -127,6 +133,8 @@ created once and appended to its slot (`TermSession.attach`), so switching tabs 
 - addons: fit, serialize, Unicode 11 (`allowProposedApi`), web links (opened via the opener plugin), WebGL
   (falls back to the DOM renderer on failure or context loss);
 - opaque light/dark palettes; `watchTheme` swaps them live;
+- font size is global (`app.fontSize`, `localStorage` `sshy.fontSize`): `Ctrl` (`⌘` on macOS) + `=`/`-`/`0`
+  are app shortcuts (`matchShortcut`), and `setFontSize` refits each terminal;
 - resizes are debounced 120 ms, skipped while hidden, deduplicated before calling `pty_resize`, and redone
   after fonts load. While a local program owns the terminal (`Foreground.busy`), narrowing clips instead of
   reflowing, using xterm's `windowsMode` — removed from xterm 6's typings but still registered and honoured,
@@ -177,8 +185,9 @@ leave the previous page's shells running), then restores tabs and reconnects the
 so macOS layout rules apply on the first frame.
 
 **macOS window** — `titleBarStyle: Overlay` with `trafficLightPosition {x: 24, y: 32}`; in tao, `y` ends up as
-the buttons' vertical centre. The sidebar header leaves 82 px for them (`[data-platform="macos"] .head`) and
-the header row is pinned to 30 px so its centre stays at y = 32. Double-clicking the tab bar's empty area
+the buttons' vertical centre. The sidebar has no brand header: on macOS an empty, draggable `.head` strip (40 px,
+only shown under `[data-platform="macos"]`) keeps the buttons clear of the host filter; on Windows and Linux
+the native title bar already shows the icon and name, so the sidebar starts with the filter. Double-clicking the tab bar's empty area
 (a `data-tauri-drag-region`) zooms/maximizes the window like a native title bar. Windows and Linux keep native
 decorations.
 
@@ -214,13 +223,13 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `view=term` / `view=tunnels` | active tab of the selected host |
 | `theme=light` / `dark` | force a theme |
 | `platform=macos` | macOS layout plus mock traffic lights at the configured position |
-| `edit=1` | open the tunnel editor |
+| `edit=1` / `e` / `f` | open the tunnel editor (`e`: custom ssh command, `f`: local command) |
 | `exit=<code>` | make tab `t1`'s pty exit with that code |
 | `fail=<host>` [`&failn=N`] | every ssh spawn to the host fails with exit 255 (only the first N) |
 | `echo=1` | the mock pty echoes input |
 | `history=1` | tab `t1` has saved scrollback |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
-| `test=keys` / `drag` / `title` / `input` | scripted checks that append JSON results to the DOM |
+| `test=keys` / `drag` / `title` / `input` / `zoom` | scripted checks that append JSON results to the DOM |
 | `report=<ms>` | dump host reconnect state and spawn timings after that time |
 
 Example: `google-chrome --headless=new --virtual-time-budget=100000 --dump-dom

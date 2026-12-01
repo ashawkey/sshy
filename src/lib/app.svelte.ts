@@ -4,6 +4,7 @@ import { api, type HostEntry, type TunnelDef, type TunnelStatus, type PtyTarget 
 import { TermSession, historyKey, type ConnState, type StateDetail } from "./terminal";
 import { applyTheme, loadTheme, nextTheme, watchTheme, type ThemeChoice } from "./theme";
 import { dirLabel } from "./command";
+import { loadFontSize, saveFontSize, stepFontSize } from "./fontsize";
 
 export const LOCAL = "@local";
 export const TUNNELS_TAB = "@tunnels";
@@ -46,14 +47,30 @@ interface SavedLayout {
   activeByHost: Record<string, string>;
 }
 
-export type Shortcut = "newTab" | "closeTab" | "nextTab" | "prevTab" | `tab${number}`;
+export type Shortcut =
+  | "newTab"
+  | "closeTab"
+  | "nextTab"
+  | "prevTab"
+  | "zoomIn"
+  | "zoomOut"
+  | "zoomReset"
+  | `tab${number}`;
 
 const isMac = navigator.userAgent.includes("Mac");
 
 /** App shortcuts: Cmd+<key> on macOS, Ctrl+Shift+<key> elsewhere (so plain
- *  Ctrl+W/T/B still reach the shell). Ctrl+Tab cycles tabs everywhere. */
+ *  Ctrl+W/T/B still reach the shell). Ctrl+Tab cycles tabs everywhere.
+ *  Font size, as in VS Code: Cmd/Ctrl + `=` / `-` / `0` (Shift allowed, so
+ *  Ctrl++ works on layouts where + needs Shift). */
 export function matchShortcut(e: KeyboardEvent): Shortcut | null {
   if (e.ctrlKey && e.key === "Tab") return e.shiftKey ? "prevTab" : "nextTab";
+  const zoomMod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (zoomMod && !e.altKey) {
+    if (e.code === "Equal" || e.code === "NumpadAdd") return "zoomIn";
+    if (e.code === "Minus" || e.code === "NumpadSubtract") return "zoomOut";
+    if (e.code === "Digit0" || e.code === "Numpad0") return "zoomReset";
+  }
   const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && e.shiftKey && !e.metaKey;
   if (!mod || e.altKey) return null;
   const k = e.code;
@@ -93,6 +110,8 @@ class AppState {
   editing = $state<TunnelDef | null>(null);
   ready = $state(false);
   theme = $state<ThemeChoice>(loadTheme());
+  /** Terminal font size (px), shared by all tabs. */
+  fontSize = $state(loadFontSize());
 
   /** Non-reactive: xterm instances keyed by tab id. */
   sessions = new Map<string, TermSession>();
@@ -190,7 +209,7 @@ class AppState {
       onHealthy: () => this.hostHealthy(tab.host),
       requestRetry: () => this.reconnectHost(tab.host),
       isAppShortcut: (e) => matchShortcut(e) !== null,
-    });
+    }, this.fontSize);
     this.sessions.set(tab.id, s);
     return s;
   }
@@ -248,6 +267,12 @@ class AppState {
     applyTheme(this.theme);
   }
 
+  zoom(dir: 1 | -1 | 0) {
+    this.fontSize = stepFontSize(this.fontSize, dir);
+    saveFontSize(this.fontSize);
+    for (const s of this.sessions.values()) s.setFontSize(this.fontSize);
+  }
+
   setHostOrder(order: string[]) {
     this.hostOrder = order;
     this.persistLayout();
@@ -271,6 +296,12 @@ class AppState {
         return this.activate(strip[(cur + 1) % strip.length]);
       case "prevTab":
         return this.activate(strip[(cur - 1 + strip.length) % strip.length]);
+      case "zoomIn":
+        return this.zoom(1);
+      case "zoomOut":
+        return this.zoom(-1);
+      case "zoomReset":
+        return this.zoom(0);
       default: {
         const n = Number(s.slice(3));
         // 1..8 → that tab (1 = tunnels), 9 → last tab
@@ -372,7 +403,8 @@ class AppState {
 
   /** Aggregate tunnel health for the sidebar dot. */
   hostTunnelHealth(host: string): "ok" | "warn" | "error" | null {
-    const enabled = this.tunnels.filter((t) => t.host === host && t.enabled);
+    const key = host === LOCAL ? "" : host; // host-less commands belong to this computer
+    const enabled = this.tunnels.filter((t) => t.host === key && t.enabled);
     if (!enabled.length) return null;
     const states = enabled.map((t) => this.statuses[t.id]?.state ?? "stopped");
     if (states.includes("error")) return "error";

@@ -11,8 +11,9 @@ const defs = [
  {id:"c",name:"proxy",host:"bastion",kind:"dynamic",listenPort:1080,enabled:true},
  {id:"d",name:"webhook",host:"bastion",kind:"remote",listenPort:9000,targetPort:3000,enabled:false},
  {id:"e",name:"cluster api",host:"lab-login",kind:"custom",command:"ssh -f -N -L 6443:10.0.0.5:6443 {host}",listenPort:6443,enabled:true,after:"c"},
+ {id:"f",name:"docs site",host:"",kind:"custom",command:"npm run dev --prefix ~/projects/docs",listenPort:5173,enabled:true},
 ];
-const st = {a:{state:"running",since:now-3_720_000},b:{state:"running",since:now-95_000},c:{state:"retrying",retryAt:now+8000,message:"ssh: connect to host bastion port 22: Network is unreachable"},d:{state:"stopped"},e:{state:"waiting",message:"waiting for proxy"}};
+const st = {a:{state:"running",since:now-3_720_000},b:{state:"running",since:now-95_000},c:{state:"retrying",retryAt:now+8000,message:"ssh: connect to host bastion port 22: Network is unreachable"},d:{state:"stopped"},e:{state:"waiting",message:"waiting for proxy"},f:{state:"running",since:now-600_000}};
 const hosts = [["gpu-node-01","10.20.1.11","dev"],["gpu-node-02","10.20.1.12","dev"],["bastion","bastion.example.org","ops"],["lab-login","login.lab.internal","dev"],["raspberry","192.168.1.40","pi"]].map(([name,hostname,user])=>({name,hostname,user,port:null,proxy_jump:null}));
 const E="\x1b[";
 const demo = [
@@ -139,11 +140,10 @@ if (q.get("test") === "dblclick") setTimeout(async () => {
   strip.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
   await new Promise((r) => setTimeout(r, 200));
   const head = document.querySelector(".sidebar .head").getBoundingClientRect();
-  const logo = document.querySelector(".sidebar .logo").getBoundingClientRect();
+  const filter = document.querySelector(".sidebar .filter").getBoundingClientRect();
   const out = document.createElement("pre"); out.id = "dbl";
   out.textContent = JSON.stringify({ tabsBefore: before, tabsAfter: window.__app.tabs.length,
-    headerButtons: document.querySelectorAll(".sidebar .head button").length,
-    logoCenterY: logo.top + logo.height / 2, logoLeft: logo.left, lightsCenterY: 32, lightsRight: 24 + 2 * 20 + 14 });
+    headHeight: head.height, filterTop: filter.top, lightsBottom: 32 + 7 });
   document.body.appendChild(out);
 }, 1500);
 if (q.get("report")) setTimeout(() => {
@@ -158,6 +158,23 @@ if (q.get("report")) setTimeout(() => {
   });
   document.body.appendChild(out);
 }, Number(q.get("report")));
-if (q.get("edit")) setTimeout(()=>{ app.editing = {...defs[q.get("edit") === "e" ? 4 : 0]}; }, 600);
+if (q.get("edit")) setTimeout(()=>{ app.editing = {...defs[{e:4,f:5}[q.get("edit")] ?? 0]}; }, 600);
+if (q.get("test") === "zoom") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ta = document.querySelector('.slot[style*="block"] .xterm-helper-textarea');
+  const mac = navigator.userAgent.includes("Mac");
+  const press = (code, key) => ta.dispatchEvent(new KeyboardEvent("keydown", { code, key, bubbles: true, cancelable: true, ctrlKey: !mac, metaKey: mac }));
+  const s1 = window.__app.sessions.get("t1");
+  const size = () => ({ font: s1.term.options.fontSize, cols: s1.term.cols, rows: s1.term.rows });
+  window.__writes = [];
+  const res = { start: size() };
+  press("Equal", "="); press("Equal", "="); await sleep(300); res.in2 = size();
+  press("Minus", "-"); await sleep(300); res.out1 = size();
+  res.saved = localStorage.getItem("sshy.fontSize");
+  press("Digit0", "0"); await sleep(300); res.reset = size();
+  res.t2font = window.__app.sessions.get("t2").term.options.fontSize;
+  res.writes = window.__writes;
+  const out = document.createElement("pre"); out.id = "zoomtest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
 if (q.get("view")==="tunnels-sel") setTimeout(()=>{ app.selected="gpu-node-01"; app.activate("@tunnels"); }, 400);
 </script></body></html>

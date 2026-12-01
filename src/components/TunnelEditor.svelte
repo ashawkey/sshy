@@ -30,7 +30,11 @@
       label: "Remote forward",
       help: "The reverse: opens a port on the server that leads back to a host:port as seen from this computer (ssh -R), e.g. let the server reach a service running on your laptop.",
     },
-    { kind: "custom", label: "Custom command", help: "Any command, kept running and restarted when it exits." },
+    {
+      kind: "custom",
+      label: "Custom command",
+      help: "Any command, on this computer or on a server through ssh, kept running and restarted when it exits — e.g. a local dev server, autossh, or an ssh one-liner. Leave the host empty for a purely local command.",
+    },
   ];
 
   /** Tunnels this one may start after (not itself). */
@@ -90,7 +94,7 @@
       void save();
     }}
   >
-    <h2>{isNew ? "New tunnel" : "Edit tunnel"}</h2>
+    <h2>{isNew ? "New persistent command" : "Edit persistent command"}</h2>
 
     <div class="seg">
       {#each KINDS as k}
@@ -106,8 +110,13 @@
         <input bind:value={d.name} placeholder="optional, e.g. jupyter" spellcheck="false" />
       </label>
       <label>
-        <span>SSH host</span>
-        <input bind:value={d.host} list="sshy-hosts" placeholder="Host alias from ~/.ssh/config" spellcheck="false" />
+        <span>{d.kind === "custom" ? "SSH host (optional)" : "SSH host"}</span>
+        <input
+          bind:value={d.host}
+          list="sshy-hosts"
+          placeholder={d.kind === "custom" ? "empty = this computer" : "Host alias from ~/.ssh/config"}
+          spellcheck="false"
+        />
         <datalist id="sshy-hosts">
           {#each app.allHosts as h}<option value={h.name}></option>{/each}
         </datalist>
@@ -159,11 +168,18 @@
       {:else}
         <label class="wide">
           <span>Command</span>
-          <textarea class="mono" rows="3" bind:value={d.command} spellcheck="false"></textarea>
+          <textarea
+            class="mono"
+            rows="3"
+            bind:value={d.command}
+            spellcheck="false"
+            placeholder={d.host.trim() ? "ssh -N -L 8888:localhost:8888 {host}" : "npm run dev --prefix ~/projects/site"}
+          ></textarea>
           <small>
-            <code>{"{host}"}</code> is replaced with the host above. For <code>ssh</code>, <code>-f</code> is dropped
-            (sshy supervises the process), <code>-N</code> is added when there is no remote command, and keep-alive
-            options are added unless you set them.
+            Runs directly on this computer (no shell — wrap it in <code>sh -c '…'</code> for pipes or
+            <code>cd</code>). <code>{"{host}"}</code> is replaced with the host above. For <code>ssh</code>,
+            <code>-f</code> is dropped (sshy supervises the process), <code>-N</code> is added when there is no remote
+            command, and keep-alive options are added unless you set them.
           </small>
         </label>
         <label>
@@ -178,11 +194,11 @@
       <select bind:value={d.after}>
         <option value={null}>— no dependency (start right away)</option>
         {#each others as t (t.id)}
-          <option value={t.id}>{t.name} · {t.host || "local"}</option>
+          <option value={t.id}>{t.name} · {t.host || "this computer"}</option>
         {/each}
       </select>
       <small>
-        Waits until that tunnel is running, and restarts after it reconnects — e.g. when this tunnel goes through a
+        Waits until that one is running, and restarts after it reconnects — e.g. when this tunnel goes through a
         SOCKS proxy defined above.
       </small>
     </label>
