@@ -48,13 +48,18 @@ pub struct TunnelDef {
     pub command: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    /// Id of a tunnel this one depends on (e.g. a SOCKS proxy it goes
+    /// through): it only starts once that tunnel is running, and restarts
+    /// after that tunnel reconnects.
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatus {
     pub id: String,
-    /// stopped | connecting | running | retrying | error
+    /// stopped | waiting | connecting | running | retrying | error
     pub state: &'static str,
     pub message: Option<String>,
     pub pid: Option<u32>,
@@ -138,6 +143,9 @@ fn kill_orphans(_entries: &HashMap<String, PidEntry>) {}
 
 const BACKOFF: [u64; 6] = [1, 2, 5, 10, 20, 30];
 const MAX_LOG_LINES: usize = 200;
+/// Exit reason when a tunnel is restarted on purpose (system wake-up, or the
+/// tunnel it depends on went down); restarts immediately.
+const RESTARTED: &str = "restarted (system wake-up or its dependency reconnected)";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -336,6 +344,24 @@ pub fn preview(def: &TunnelDef) -> Result<String, String> {
         .join(" "))
 }
 
+/// Reject self-dependencies and cycles (A after B after A), which would wait forever.
+fn check_dependency(defs: &[TunnelDef], def: &TunnelDef) -> Result<(), String> {
+    let mut seen = vec![def.id.clone()];
+    let mut next = def.after.clone().filter(|a| !a.is_empty());
+    while let Some(id) = next {
+        if seen.contains(&id) {
+            return Err("circular \"start after\" dependency".into());
+        }
+        seen.push(id.clone());
+        next = defs
+            .iter()
+            .find(|d| d.id == id && d.id != def.id)
+            .and_then(|d| d.after.clone())
+            .filter(|a| !a.is_empty());
+    }
+    Ok(())
+}
+
 /// Local address to probe to decide that a tunnel is up.
 fn probe_addr(def: &TunnelDef) -> Option<SocketAddr> {
     let port = def.listen_port?;
@@ -446,6 +472,13 @@ impl TunnelManager {
         if def.id.is_empty() {
             def.id = new_id();
         }
+        if def.after.as_deref().is_some_and(str::is_empty) {
+            def.after = None;
+        }
+        {
+            let st = self.state.lock().unwrap();
+            check_dependency(&st.defs, &def)?;
+        }
         if def.name.trim().is_empty() {
             def.name = match def.kind {
                 TunnelKind::Local => format!("L {}", def.listen_port.unwrap_or(0)),
@@ -480,6 +513,11 @@ impl TunnelManager {
         self.stop_runtime(id);
         let mut st = self.state.lock().unwrap();
         st.defs.retain(|d| d.id != id);
+        for d in st.defs.iter_mut() {
+            if d.after.as_deref() == Some(id) {
+                d.after = None;
+            }
+        }
         st.rt.remove(id);
         self.save(&st);
     }
@@ -546,6 +584,36 @@ impl TunnelManager {
             r.status.clone()
         };
         self.emit(&status);
+        self.kick_dependents(id);
+    }
+
+    /// `id` went down: restart the tunnels that go through it, so they wait
+    /// for it to come back instead of hanging on a dead path.
+    fn kick_dependents(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let deps: Vec<String> = st
+            .defs
+            .iter()
+            .filter(|d| d.enabled && d.after.as_deref() == Some(id))
+            .map(|d| d.id.clone())
+            .collect();
+        for dep in deps {
+            if let Some(r) = st.rt.get_mut(&dep) {
+                if r.status.state != "waiting" {
+                    r.kick = true;
+                }
+            }
+        }
+    }
+
+    /// The tunnel `def` must wait for: Some((name, is_running)), or None when
+    /// it has no (existing) dependency.
+    fn dependency(&self, def: &TunnelDef) -> Option<(String, bool)> {
+        let after = def.after.as_deref()?;
+        let st = self.state.lock().unwrap();
+        let dep = st.defs.iter().find(|d| d.id == after)?;
+        let running = st.rt.get(after).is_some_and(|r| r.status.state == "running");
+        Some((dep.name.clone(), running))
     }
 
     fn start(&self, id: &str) {
@@ -615,6 +683,36 @@ impl TunnelManager {
                     _ => return,
                 }
             };
+            // Ordered start: wait until the tunnel this one depends on is up.
+            if let Some((name, false)) = self.dependency(&def) {
+                let waiting = {
+                    let st = self.state.lock().unwrap();
+                    st.rt.get(&id).is_some_and(|r| r.status.state == "waiting")
+                };
+                if !waiting {
+                    self.log(&id, format!("[sshy] waiting for {name}"));
+                    if !self.set_status(&id, gen, |s| {
+                        s.state = "waiting";
+                        s.message = Some(format!("waiting for {name}"));
+                        s.pid = None;
+                        s.retry_at = None;
+                    }) {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                {
+                    let mut st = self.state.lock().unwrap();
+                    let Some(r) = st.rt.get_mut(&id) else { return };
+                    if r.generation != gen {
+                        return;
+                    }
+                    r.kick = false; // a kick while waiting changes nothing
+                }
+                backoff_idx = 0;
+                continue;
+            }
+
             let (program, args) = match build_command(&def) {
                 Ok(v) => v,
                 Err(e) => {
@@ -723,7 +821,7 @@ impl TunnelManager {
                                     let _ = c.wait();
                                 }
                                 backoff_idx = 0;
-                                Some("restarted after system wake".to_string())
+                                Some(RESTARTED.to_string())
                             } else {
                                 match r.child.as_mut().map(|c| c.try_wait()) {
                                     Some(Ok(Some(status))) => {
@@ -771,10 +869,11 @@ impl TunnelManager {
                 }
             };
 
+            self.kick_dependents(&id);
             if started.elapsed() > Duration::from_secs(30) {
                 backoff_idx = 0;
             }
-            let delay = if exit_message.starts_with("restarted after") {
+            let delay = if exit_message == RESTARTED {
                 0
             } else {
                 BACKOFF[backoff_idx.min(BACKOFF.len() - 1)]
@@ -844,6 +943,7 @@ mod tests {
             target_port: Some(8889),
             command: None,
             enabled: false,
+            after: None,
         }
     }
 
@@ -863,6 +963,25 @@ mod tests {
         let out = normalize_ssh(s(&["gpu", "tail", "-f", "log"]));
         assert!(!out.contains(&"-N".to_string()));
         assert!(out.ends_with(&s(&["gpu", "tail", "-f", "log"])));
+    }
+
+    #[test]
+    fn rejects_dependency_cycles() {
+        let mut a = def(TunnelKind::Dynamic);
+        a.id = "a".into();
+        let mut b = def(TunnelKind::Local);
+        b.id = "b".into();
+        b.after = Some("a".into());
+        let defs = vec![a.clone(), b.clone()];
+        assert!(check_dependency(&defs, &b).is_ok());
+        a.after = Some("b".into()); // a -> b -> a
+        assert!(check_dependency(&defs, &a).is_err());
+        let mut c = def(TunnelKind::Local);
+        c.id = "c".into();
+        c.after = Some("c".into());
+        assert!(check_dependency(&defs, &c).is_err());
+        c.after = Some("missing".into()); // dangling: ignored, not an error
+        assert!(check_dependency(&defs, &c).is_ok());
     }
 
     #[test]

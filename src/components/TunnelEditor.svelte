@@ -14,18 +14,34 @@
 
   // svelte-ignore state_referenced_locally
   const isNew = !def.id;
-  const KINDS: { kind: TunnelKind; label: string }[] = [
-    { kind: "local", label: "Local forward" },
-    { kind: "dynamic", label: "SOCKS proxy" },
-    { kind: "remote", label: "Remote forward" },
-    { kind: "custom", label: "Custom command" },
+  const KINDS: { kind: TunnelKind; label: string; help: string }[] = [
+    {
+      kind: "local",
+      label: "Local forward",
+      help: "Opens a port on this computer that leads to a host:port as seen from the server (ssh -L). Use it to reach a service on the server, e.g. localhost:8888 → Jupyter on the server.",
+    },
+    {
+      kind: "dynamic",
+      label: "SOCKS proxy",
+      help: "Opens a SOCKS5 proxy on this computer; traffic sent through it leaves from the server (ssh -D).",
+    },
+    {
+      kind: "remote",
+      label: "Remote forward",
+      help: "The reverse: opens a port on the server that leads back to a host:port as seen from this computer (ssh -R), e.g. let the server reach a service running on your laptop.",
+    },
+    { kind: "custom", label: "Custom command", help: "Any command, kept running and restarted when it exits." },
   ];
+
+  /** Tunnels this one may start after (not itself). */
+  const others = $derived(app.tunnels.filter((t) => t.id !== d.id));
 
   /** Fill defaults the user left empty (target port = listen port). */
   function normalized(): TunnelDef {
     const out = $state.snapshot(d) as TunnelDef;
     const num = (v: unknown) => (v === "" || v == null || Number.isNaN(Number(v)) ? null : Number(v));
     out.listenPort = num(out.listenPort);
+    out.after = out.after || null;
     out.targetPort = num(out.targetPort) ?? (out.kind === "local" || out.kind === "remote" ? out.listenPort : null);
     return out;
   }
@@ -81,6 +97,8 @@
         <button type="button" class:on={d.kind === k.kind} onclick={() => (d.kind = k.kind)}>{k.label}</button>
       {/each}
     </div>
+
+    <p class="help">{KINDS.find((k) => k.kind === d.kind)?.help}</p>
 
     <div class="grid">
       <label>
@@ -154,6 +172,20 @@
         </label>
       {/if}
     </div>
+
+    <label class="after">
+      <span>Start after</span>
+      <select bind:value={d.after}>
+        <option value={null}>— no dependency (start right away)</option>
+        {#each others as t (t.id)}
+          <option value={t.id}>{t.name} · {t.host || "local"}</option>
+        {/each}
+      </select>
+      <small>
+        Waits until that tunnel is running, and restarts after it reconnects — e.g. when this tunnel goes through a
+        SOCKS proxy defined above.
+      </small>
+    </label>
 
     <div class="preview">
       <span>Runs</span>
@@ -234,6 +266,18 @@
     color: var(--accent);
     background: var(--popover);
     box-shadow: var(--shadow);
+  }
+  .help {
+    margin: -6px 2px 14px;
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .after {
+    margin-top: 12px;
+  }
+  select {
+    height: 36px;
   }
   .grid {
     display: grid;

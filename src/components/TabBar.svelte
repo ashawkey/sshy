@@ -7,9 +7,6 @@
     app.tunnels.some((t) => t.enabled && ["retrying", "error"].includes(app.statuses[t.id]?.state ?? "")),
   );
 
-  function onStripDblClick(e: MouseEvent) {
-    if (e.target === e.currentTarget) app.newTab();
-  }
 </script>
 
 <div class="bar" data-tauri-drag-region>
@@ -26,7 +23,7 @@
     {/if}
   </button>
 
-  <div class="strip" role="tablist" tabindex="-1" ondblclick={onStripDblClick} data-tauri-drag-region>
+  <div class="strip" role="tablist" tabindex="-1" data-tauri-drag-region>
     {#each app.hostTabs as t (t.id)}
       <div
         class="tab"
@@ -78,7 +75,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     height: 100%;
     overflow-x: auto;
     scrollbar-width: none;
@@ -98,12 +95,17 @@
     border-radius: 11px;
     color: var(--text-2);
     cursor: pointer;
+    /* Unselected tabs are soft capsules so their bounds stay visible. */
+    background: var(--glass-soft);
+    border: 1px solid var(--line);
     transition:
       background 0.15s,
+      border-color 0.15s,
       color 0.15s;
   }
   .tab:hover {
-    background: var(--hover);
+    background: var(--surface);
+    border-color: color-mix(in srgb, var(--text) 14%, transparent);
     color: var(--text);
   }
   .tab.active {
@@ -111,7 +113,12 @@
     font-weight: 560;
     background: var(--glass-strong);
     border: 1px solid var(--glass-border);
-    box-shadow: var(--shadow), var(--glass-shine);
+    /* A tight shadow: the scrolling strip clips anything that reaches past
+       its 6px vertical margin (the panel-sized --shadow showed as a box). */
+    box-shadow:
+      0 1px 2px rgba(15, 23, 42, 0.08),
+      0 3px 8px rgba(15, 23, 42, 0.07),
+      var(--glass-shine);
   }
   .pinned {
     flex: none;

@@ -1,65 +1,190 @@
 # sshy
 
-A deliberately tiny SSH terminal + tunnel manager (Tauri 2 + Svelte 5 + xterm.js).
+**A tiny SSH terminal that keeps your tunnels alive.**
 
-**[Website](https://ashawkey.github.io/sshy/) · [Download](https://github.com/ashawkey/sshy/releases/latest)** — Windows (portable `.zip` or installer), macOS (universal `.dmg`), Linux (`.AppImage` / `.deb`).
+sshy reads your `~/.ssh/config`, opens terminals in tabs, and supervises your port forwards and SOCKS
+proxies — reconnecting everything after your laptop wakes up. It is the terminal + SSH part of a big IDE,
+and nothing else.
+
+**[Website](https://ashawkey.github.io/sshy/) · [Download the latest release](https://github.com/ashawkey/sshy/releases/latest)**
 
 ![sshy](site/assets/tunnels.webp)
 
-- Sidebar lists hosts from `~/.ssh/config` (with `Include`) plus a local terminal; collapsible.
-- Each host has its own browser-style terminal tabs, plus a pinned **Tunnels** tab.
-- Tunnels: local forward (`-L`), SOCKS (`-D`), remote forward (`-R`) or any custom command
-  (`{host}` substituted). They are supervised: restarted with backoff on exit, force-restarted after
-  system sleep/wake, and the enabled ones start with the app.
-- Hosts are grouped into local / connected / other, and can be reordered by drag and drop.
-- Tabs are titled like VS Code: the running command (or the prompt's directory when idle).
-- Dropped ssh connections reconnect per host with backoff, showing ssh's error and a countdown;
-  after 6 retries sshy stops and waits for you. Layout + scrollback are restored on restart.
+- **Your ssh config, as is** — every `Host` in `~/.ssh/config` (and `Include`d files) appears in the
+  sidebar. Connections use your system `ssh`, so keys, agents, `ProxyJump` and 2FA prompts all just work.
+- **Tabs per server** — pick a host, get browser-style terminal tabs. Titles follow the running command,
+  like VS Code.
+- **Persistent tunnels** — local / remote forwards, SOCKS proxies or any command, kept running in the
+  background and restarted on failure.
+- **Survives sleep** — after the system wakes up, tunnels restart immediately and terminals reconnect.
+- **Picks up where you left off** — open tabs and their scrollback are restored when you reopen sshy.
+- **Small** — a few MB, with light and dark themes that follow your system.
 
-All connections go through the system `ssh` binary, so your ssh config, agent, keys, ProxyJump etc. just work.
+## Install
 
-## Develop
+| Platform | File | |
+|---|---|---|
+| Windows | [`sshy-windows-x64-portable.zip`](https://github.com/ashawkey/sshy/releases/latest/download/sshy-windows-x64-portable.zip) | portable: unzip anywhere, run `sshy.exe` |
+| Windows | [`sshy-windows-x64-setup.exe`](https://github.com/ashawkey/sshy/releases/latest/download/sshy-windows-x64-setup.exe) | installer |
+| macOS (Apple Silicon + Intel) | [`sshy-macos-universal.dmg`](https://github.com/ashawkey/sshy/releases/latest/download/sshy-macos-universal.dmg) | |
+| Linux | [`sshy-linux-x86_64.AppImage`](https://github.com/ashawkey/sshy/releases/latest/download/sshy-linux-x86_64.AppImage) | any distribution |
+| Debian / Ubuntu | [`sshy-linux-amd64.deb`](https://github.com/ashawkey/sshy/releases/latest/download/sshy-linux-amd64.deb) | |
 
-Prerequisites: Node 18+, Rust (stable), and on Linux the WebKitGTK dev packages:
+### macOS
+
+Open the `.dmg` and drag **sshy** into Applications. The app is not notarized by Apple, so before the
+first launch remove the quarantine flag:
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-  libayatana-appindicator3-dev librsvg2-dev
+xattr -cr /Applications/sshy.app
 ```
+
+Without this, macOS reports the app as "damaged". (Alternatively, right-click the app → **Open** once.)
+
+### Windows
+
+Windows 10/11 already include everything sshy needs: the OpenSSH client and the WebView2 runtime. The
+builds are unsigned, so SmartScreen may warn on first launch — choose **More info → Run anyway**.
+
+### Linux
 
 ```sh
-npm install
-npm run tauri dev       # run the app
-npm run tauri build     # build a bundle for the current OS
+chmod +x sshy-linux-x86_64.AppImage && ./sshy-linux-x86_64.AppImage
+# or, on Debian / Ubuntu
+sudo apt install ./sshy-linux-amd64.deb
 ```
 
-`preview.html` renders the UI in a normal browser with mocked backend (`npx vite`, then open
-`/preview.html?view=tunnels`), handy for styling work.
+### Requirements
 
-## Releasing
+- An OpenSSH client (`ssh`) on your `PATH` — built into macOS, Windows 10/11 and most Linux distributions.
+- For **tunnels**: key-based login (a key without a passphrase, or one loaded into `ssh-agent`). Tunnels run
+  in the background where nobody can type a password; see [Troubleshooting](#troubleshooting). Terminals can
+  use passwords and 2FA normally.
 
-Push a tag like `v0.2.0` (keep `version` in `src-tauri/tauri.conf.json` in sync). The `Release` workflow builds
-all three platforms and attaches them to a GitHub release with stable file names; the `Pages` workflow publishes
-`site/` to GitHub Pages on every change.
+## Using sshy
 
-## Shortcuts
+### Hosts and terminals
 
-macOS uses `Cmd`, Linux/Windows use `Ctrl+Shift` (so `Ctrl+W/T` still reach the shell).
+The sidebar has three groups:
+
+- **Local** — a terminal on this machine (your login shell; PowerShell on Windows).
+- **Connected** — hosts with terminal tabs open.
+- **Other hosts** — the rest of your ssh config.
+
+Click a host to open a terminal, or to return to its tabs. Each host keeps its own tabs; add more with **+**.
+Only concrete aliases are listed — a `Host *.corp` pattern is not a host you can click.
+
+Drag hosts to reorder them (or focus one and press `Alt+↑` / `Alt+↓`); the order is remembered. Type in
+**Filter hosts** to search by alias or hostname, and switch between system / light / dark theme with the button
+at the bottom of the sidebar.
+
+Tab titles show what is running — `python`, `htop`, `vim` — and the current directory while the shell is
+idle. Hover over a tab for its full title.
+
+### Tunnels and port forwarding
+
+Open the **Tunnels** tab (the first tab, with the ⇄ icon) and click **New tunnel**:
+
+| Type | Runs | Example |
+|---|---|---|
+| Local forward | `ssh -L` | `localhost:8888` on your machine → the server's `localhost:8888` (e.g. Jupyter) |
+| SOCKS proxy | `ssh -D` | a SOCKS5 proxy on `localhost:1080` through the server |
+| Remote forward | `ssh -R` | the server's port 9000 → `localhost:3000` on your machine |
+| Custom command | anything | `autossh …`, `cloudflared …`, or your own `ssh` one-liner |
+
+The editor shows the exact command that will run. In custom commands, `{host}` is replaced with the selected
+host. For `ssh` commands sshy drops `-f` (it has to own the process to supervise it), adds `-N` when there is
+no remote command, and adds keep-alive and fail-fast options unless you set them yourself — so an existing
+`ssh -f -N -D 1080 myhost` can be pasted as is.
+
+**Local or remote?** To make a port on *your machine* reach a service on (or behind) the server — the usual
+case, `localhost:port` → `server:port` — use **Local forward**. **Remote forward** is the reverse: it opens a
+port on the *server* that leads back to your machine.
+
+**Tunnels that depend on each other.** If a tunnel only works through another one — say a port forward to a
+host you can only reach through a SOCKS proxy on a different server — set **Start after** to that tunnel. It
+then waits ("waiting for proxy") until the other tunnel is running, and when that tunnel drops or reconnects
+after sleep, it is restarted after it again. Chains work; circular dependencies are rejected.
+
+Each tunnel shows its state (running, connecting, waiting, retrying with a countdown, stopped), ssh's last
+error and a log. Running local forwards get an **Open in browser** button. While a tunnel's switch is on, sshy restarts it
+whenever it exits, restarts it right after the system wakes up, and starts it again with the app.
+
+### Reconnecting
+
+When an ssh connection drops, sshy reconnects that host's terminals by itself, after 1, 3, 5, 10, 20 and
+30 seconds. The terminal shows ssh's error message, a countdown and **Reconnect now**. After 6 failed retries
+sshy stops and waits — the host's tab count turns red in the sidebar — until you click **Reconnect** (or press
+Enter in the terminal). Waking from sleep or regaining the network retries right away.
+
+If you end a session yourself (`exit`), the tab stays open with a **Reconnect** button.
+
+### Sessions and history
+
+Open tabs, their titles, the sidebar layout and each terminal's scrollback (the last 3000 lines) are saved and
+restored the next time you start sshy, and ssh tabs reconnect automatically. Programs that were running on the
+server are not restored — use `tmux` or `screen` on the server for that.
+
+## Keyboard shortcuts
+
+`Mod` is `⌘` on macOS and `Ctrl+Shift` on Windows and Linux (so plain `Ctrl+W` and `Ctrl+T` still reach your
+shell).
 
 | Action | Keys |
 |---|---|
 | New terminal tab | `Mod+T` |
 | Close tab | `Mod+W` |
-| Toggle sidebar | `Mod+B` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
-| Jump to tab (1 = Tunnels, 9 = last) | `Mod+1..9` |
-| Copy / paste (Linux, Windows) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
-| Start / end of line, delete to line start (macOS) | `⌘←` / `⌘→`, `⌘⌫` |
+| Jump to tab (1 = Tunnels, 9 = last) | `Mod+1` … `Mod+9` |
+| Copy / paste (Windows, Linux) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| Copy / paste (macOS) | `⌘C` / `⌘V` |
+| Start / end of line (macOS) | `⌘←` / `⌘→` |
+| Delete to start of line (macOS) | `⌘⌫` |
 | Previous / next word (macOS) | `⌥←` / `⌥→` |
-| New line without submitting (e.g. Claude Code) | `Shift+Enter` |
-| Reorder hosts in the sidebar | drag, or `Alt+↑` / `Alt+↓` |
+| New line without submitting (Claude Code, Codex, …) | `Shift+Enter` |
+| Reorder hosts | drag, or `Alt+↑` / `Alt+↓` |
 
-## Data
+Programs in the terminal (tmux, vim, …) can copy to your clipboard with OSC 52, and links open in your browser.
 
-Stored under the app's data/config dirs (e.g. `~/.config/dev.sshy.app` and `~/.local/share/dev.sshy.app` on Linux):
-`tunnels.json`, `store/session.json`, `store/history/<tab>.txt`.
+## Where sshy keeps its data
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Tunnels (`tunnels.json`) | `~/.config/dev.sshy.app/` | `~/Library/Application Support/dev.sshy.app/` | `%APPDATA%\dev.sshy.app\` |
+| Layout and scrollback (`store/`) | `~/.local/share/dev.sshy.app/` | `~/Library/Application Support/dev.sshy.app/` | `%APPDATA%\dev.sshy.app\` |
+
+sshy never modifies `~/.ssh/config`. To start fresh, quit sshy and delete these folders.
+
+## Troubleshooting
+
+**A tunnel keeps retrying with `Permission denied`.** Tunnels run non-interactively (`BatchMode=yes`), so
+password logins and passphrase prompts can't work there. Load your key into the agent with `ssh-add` (on macOS,
+`ssh-add --apple-use-keychain` plus `UseKeychain yes` in your ssh config), or use a key without a passphrase.
+
+**A tunnel fails with `Address already in use`.** Another program already uses that local port. Pick another
+port or stop that program.
+
+**macOS says sshy "is damaged and can't be opened".** Run `xattr -cr /Applications/sshy.app` (see
+[Install](#macos)).
+
+**A host from my ssh config is missing.** Only concrete aliases are listed, not `Host *` patterns or `Match`
+blocks. Edit the config and click ↻ next to the host list to reload it.
+
+**Linux: the window takes about 25 seconds to appear.** GTK waits for the desktop portal
+(`xdg-desktop-portal`) at startup; if that service is broken in your session, every GTK app stalls the same
+way. Check `systemctl --user status xdg-desktop-portal`; often running
+`systemctl --user import-environment DISPLAY XAUTHORITY` and restarting the portal fixes it.
+
+**A custom command can't find its program (e.g. `autossh`).** sshy takes `PATH` from your login shell at
+startup; make sure your shell profile puts the program on `PATH`.
+
+## Building from source
+
+```sh
+npm install
+npm run tauri dev     # run in development
+npm run tauri build   # bundle for the current OS
+```
+
+You need Node 22+, stable Rust and, on Linux, the WebKitGTK development packages. See
+[AGENTS.md](AGENTS.md) for the architecture, development workflow and release process.

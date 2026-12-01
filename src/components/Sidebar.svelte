@@ -36,7 +36,7 @@
   let swallowClick = false;
   const sections: Partial<Record<GroupKey, HTMLElement>> = {};
 
-  const movable = (g: GroupKey) => !app.collapsed && !filter.trim() && groups[g].length > 1;
+  const movable = (g: GroupKey) => !filter.trim() && groups[g].length > 1;
 
   function move(g: GroupKey, from: number, to: number) {
     if (from === to) return;
@@ -137,25 +137,6 @@
     ].join(" ");
   }
 
-  /** FNV-1a so similar names (node-01 / node-02) get distinct colours. */
-  function hue(s: string) {
-    let h = 0x811c9dc5;
-    for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
-    return h % 360;
-  }
-
-  /** First + last word initial, then the trailing number without zero padding:
-   *  "gcp-iad-cs-001" → "GC1", "gcp-iad-cs-001-vscode-02" → "GV2", "raspberry" → "RA". */
-  function initials(name: string) {
-    const parts = name.split(/[^a-zA-Z0-9]+/).filter(Boolean);
-    const words = parts.filter((p) => !/^\d+$/.test(p));
-    const nums = parts.filter((p) => /^\d+$/.test(p));
-    const num = nums.length ? String(Number(nums[nums.length - 1])).slice(-2) : "";
-    let letters = words.length >= 2 ? words[0][0] + words[words.length - 1][0] : (words[0] ?? name).slice(0, num ? 1 : 2);
-    return (letters + num).toUpperCase().slice(0, 3);
-  }
-
-
   function subtitle(h: HostEntry) {
     if (!h.hostname && !h.user) return "";
     const host = h.hostname ?? h.name;
@@ -186,7 +167,7 @@
   }
 </script>
 
-{#snippet hostItem(name: string, label: string, sub: string, isLocal: boolean)}
+{#snippet hostItem(name: string, label: string, sub: string)}
   {@const live = liveState(name)}
   {@const count = app.tabs.filter((t) => t.host === name).length}
   {@const health = app.hostTunnelHealth(name)}
@@ -196,14 +177,7 @@
     onclick={() => app.selectHost(name)}
     title={sub ? `${label}\n${sub}` : label}
   >
-    {#if app.collapsed}
-      <!-- The rail has no names, so it keeps a compact identifier. -->
-      <span class="avatar" class:local={isLocal} style="--h:{hue(name)}">
-        {#if isLocal}<Icon name="terminal" size={15} />{:else}{initials(label)}{/if}
-        {#if live}<span class="live dot {live}"></span>{/if}
-      </span>
-    {:else}
-      <span class="lead" title={live ?? "not connected"}>
+    <span class="lead" title={live ?? "not connected"}>
         <span class="dot {live ?? 'idle'}"></span>
       </span>
       <span class="meta">
@@ -225,7 +199,6 @@
           >
         {/if}
       </span>
-    {/if}
   </button>
 {/snippet}
 
@@ -245,51 +218,40 @@
         onclickcapture={onClickCapture}
         onkeydown={(e) => onRowKey(e, g, i, h.name)}
       >
-        {@render hostItem(h.name, h.name, subtitle(h), false)}
+        {@render hostItem(h.name, h.name, subtitle(h))}
       </div>
     {/each}
   </div>
 {/snippet}
 
-<aside class="sidebar glass" class:collapsed={app.collapsed}>
+<aside class="sidebar glass">
   <div class="head" data-tauri-drag-region>
-    {#if !app.collapsed}
-      <img class="logo" src="/icon.svg" alt="" data-tauri-drag-region />
-      <span class="brand" data-tauri-drag-region>sshy</span>
-    {/if}
-    <button class="icon-btn" onclick={() => app.toggleSidebar()} title="Toggle sidebar">
-      <Icon name="sidebar" />
-    </button>
+    <img class="logo" src="/icon.svg" alt="" data-tauri-drag-region />
+    <span class="brand" data-tauri-drag-region>sshy</span>
   </div>
 
-  {#if !app.collapsed}
-    <label class="filter">
-      <Icon name="search" size={14} />
-      <input placeholder="Filter hosts" bind:value={filter} spellcheck="false" />
-    </label>
-  {/if}
+  <label class="filter">
+    <Icon name="search" size={14} />
+    <input placeholder="Filter hosts" bind:value={filter} spellcheck="false" />
+  </label>
 
   <div class="list" class:reordering={drag !== null}>
-    {#if !app.collapsed}<h3>Local</h3>{/if}
-    {@render hostItem(LOCAL, "Local terminal", "", true)}
+    <h3>Local</h3>
+    {@render hostItem(LOCAL, "Local terminal", "")}
 
     {#if groups.connected.length}
-      {#if !app.collapsed}<h3>Connected</h3>{:else}<div class="divider"></div>{/if}
+      <h3>Connected</h3>
       {@render section("connected")}
     {/if}
 
-    {#if !app.collapsed}
-      <h3>
-        <span>{groups.connected.length ? "Other hosts" : "SSH hosts"}</span>
-        <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
-          <Icon name="refresh" size={13} />
-        </button>
-      </h3>
-    {:else if groups.hosts.length}
-      <div class="divider"></div>
-    {/if}
+    <h3>
+      <span>{groups.connected.length ? "Other hosts" : "SSH hosts"}</span>
+      <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
+        <Icon name="refresh" size={13} />
+      </button>
+    </h3>
     {@render section("hosts")}
-    {#if !app.allHosts.length && !app.collapsed}
+    {#if !app.allHosts.length}
       <p class="empty">No <code>Host</code> entries found in <code>~/.ssh/config</code>.</p>
     {/if}
   </div>
@@ -312,13 +274,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    /* 30px row: on macOS the traffic lights are centred on it (y = 10 + 7 + 15). */
+    min-height: 30px;
+    box-sizing: content-box;
     padding: 12px 10px 8px 14px;
   }
-  .collapsed .head {
-    justify-content: center;
-    padding-left: 0;
-    padding-right: 0;
-  }
+
   /* macOS: the traffic lights are placed inside this header row
      (trafficLightPosition in tauri.conf.json: x 24..78, centred at y 32),
      so keep the left of the row free for them. */
@@ -326,10 +287,7 @@
     padding-top: 7px;
     padding-left: 82px;
   }
-  /* Collapsed rail is too narrow to share the row: give them their own. */
-  :global([data-platform="macos"]) .collapsed .head {
-    padding: 44px 0 4px;
-  }
+
   .logo {
     width: 24px;
     height: 24px;
@@ -387,12 +345,7 @@
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }
-  .divider {
-    width: 36px;
-    height: 1px;
-    margin: 8px auto;
-    background: var(--line);
-  }
+
   .spin :global(svg) {
     animation: spin 0.6s linear;
   }
@@ -447,10 +400,7 @@
     text-align: left;
     transition: background 0.15s;
   }
-  .collapsed .host {
-    justify-content: center;
-    padding: 6px 0;
-  }
+
   .host:hover {
     background: var(--hover);
   }
@@ -469,35 +419,9 @@
     box-shadow: inset 0 0 0 1.5px var(--text-3);
     opacity: 0.6;
   }
-  .avatar {
-    position: relative;
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 10px;
-    font-size: 10.5px;
-    font-weight: 700;
-    color: white;
-    background: linear-gradient(145deg, hsl(var(--h) 72% 60%), hsl(calc(var(--h) + 40) 68% 50%));
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
-  }
-  .avatar.local {
-    color: var(--text-2);
-    background: var(--surface);
-    border: 1px solid var(--line);
-    box-shadow: none;
-  }
-  .live {
-    position: absolute;
-    right: -3px;
-    bottom: -3px;
-    width: 9px;
-    height: 9px;
-    border: 2px solid var(--popover);
-    box-sizing: content-box;
-  }
+
+
+
   .meta {
     flex: 1;
     min-width: 0;
@@ -571,8 +495,5 @@
     padding: 8px 8px 8px 10px;
     border-top: 1px solid var(--line);
   }
-  .collapsed .foot {
-    justify-content: center;
-    padding: 8px 0;
-  }
+
 </style>

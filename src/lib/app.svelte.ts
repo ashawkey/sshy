@@ -40,14 +40,13 @@ export const MAX_HOST_FAILURES = HOST_RETRY_DELAYS.length;
 
 interface SavedLayout {
   selected: string;
-  collapsed: boolean;
   /** User's drag-and-drop order of ssh hosts (names). */
   hostOrder?: string[];
   tabs: { id: string; host: string; title: string }[];
   activeByHost: Record<string, string>;
 }
 
-export type Shortcut = "newTab" | "closeTab" | "toggleSidebar" | "nextTab" | "prevTab" | `tab${number}`;
+export type Shortcut = "newTab" | "closeTab" | "nextTab" | "prevTab" | `tab${number}`;
 
 const isMac = navigator.userAgent.includes("Mac");
 
@@ -60,7 +59,6 @@ export function matchShortcut(e: KeyboardEvent): Shortcut | null {
   const k = e.code;
   if (k === "KeyT") return "newTab";
   if (k === "KeyW") return "closeTab";
-  if (k === "KeyB") return "toggleSidebar";
   if (k === "BracketRight") return "nextTab";
   if (k === "BracketLeft") return "prevTab";
   const m = /^Digit([0-9])$/.exec(k);
@@ -81,7 +79,6 @@ class AppState {
   platform = $state("linux");
   hosts = $state<HostEntry[]>([]);
   selected = $state(LOCAL);
-  collapsed = $state(false);
   /** Saved sidebar order of ssh hosts; unlisted hosts follow in config order. */
   hostOrder = $state<string[]>([]);
   tabs = $state<TabInfo[]>([]);
@@ -256,11 +253,6 @@ class AppState {
     this.persistLayout();
   }
 
-  toggleSidebar() {
-    this.collapsed = !this.collapsed;
-    this.persistLayout();
-  }
-
   /** Ordered ids in the current tab strip (tunnels tab first). */
   private strip() {
     return [TUNNELS_TAB, ...this.hostTabs.map((t) => t.id)];
@@ -275,8 +267,6 @@ class AppState {
       case "closeTab":
         if (this.active !== TUNNELS_TAB) this.closeTab(this.active);
         return;
-      case "toggleSidebar":
-        return this.toggleSidebar();
       case "nextTab":
         return this.activate(strip[(cur + 1) % strip.length]);
       case "prevTab":
@@ -417,7 +407,6 @@ class AppState {
   private async writeLayout() {
     const layout: SavedLayout = {
       selected: this.selected,
-      collapsed: this.collapsed,
       hostOrder: $state.snapshot(this.hostOrder),
       tabs: this.tabs.map(({ id, host, title }) => ({ id, host, title })),
       activeByHost: $state.snapshot(this.activeByHost),
@@ -437,7 +426,6 @@ class AppState {
       this.newTab(LOCAL);
       return;
     }
-    this.collapsed = !!layout.collapsed;
     this.hostOrder = Array.isArray(layout.hostOrder) ? layout.hostOrder : [];
     this.selected = layout.selected || LOCAL;
     this.activeByHost = layout.activeByHost ?? {};

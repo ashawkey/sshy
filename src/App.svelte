@@ -57,7 +57,7 @@
   });
 </script>
 
-<div class="app" class:collapsed={app.collapsed}>
+<div class="app">
   <Sidebar />
 
   <main>
@@ -131,12 +131,8 @@
     padding: 10px;
     transition: grid-template-columns 0.25s cubic-bezier(0.3, 1, 0.4, 1);
   }
-  .app.collapsed {
-    --sidebar-w: 58px;
-  }
-  :global([data-platform="macos"]) .app.collapsed {
-    --sidebar-w: 78px;
-  }
+
+
   main {
     display: flex;
     flex-direction: column;

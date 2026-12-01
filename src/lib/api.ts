@@ -21,9 +21,11 @@ export interface TunnelDef {
   targetPort?: number | null;
   command?: string | null;
   enabled: boolean;
+  /** Id of a tunnel to start after (waits until it is running). */
+  after?: string | null;
 }
 
-export type TunnelState = "stopped" | "connecting" | "running" | "retrying" | "error";
+export type TunnelState = "stopped" | "waiting" | "connecting" | "running" | "retrying" | "error";
 
 export interface TunnelStatus {
   id: string;

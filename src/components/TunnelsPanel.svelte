@@ -57,6 +57,10 @@
     }
   }
 
+  function afterName(id: string) {
+    return app.tunnels.find((x) => x.id === id)?.name;
+  }
+
   function ago(ms: number | null) {
     if (!ms) return "";
     const s = Math.max(0, Math.floor((now - ms) / 1000));
@@ -73,6 +77,8 @@
         return `running · ${ago(s.since)}`;
       case "connecting":
         return "connecting…";
+      case "waiting":
+        return s.message ?? "waiting…";
       case "retrying": {
         const left = s.retryAt ? Math.max(0, Math.ceil((s.retryAt - now) / 1000)) : 0;
         return left > 0 ? `retrying in ${left}s` : "retrying…";
@@ -97,6 +103,7 @@
       targetPort: null,
       command: kind === "custom" ? "ssh -N -D 1080 {host}" : "",
       enabled: true,
+      after: null,
     };
   }
 
@@ -171,6 +178,9 @@
               <div class="line1">
                 <span class="name">{t.name}</span>
                 <span class="kind {t.kind}">{KIND_LABEL[t.kind]}</span>
+                {#if t.after && afterName(t.after)}
+                  <span class="after" title="Starts after this tunnel is running">after {afterName(t.after)}</span>
+                {/if}
                 <span class="status {st?.state ?? 'stopped'}">
                   <span class="dot {st?.state ?? 'stopped'}"></span>{statusText(t)}
                 </span>
@@ -355,6 +365,10 @@
   }
   .kind.remote {
     --k: var(--purple);
+  }
+  .after {
+    font-size: 11px;
+    color: var(--text-3);
   }
   .status {
     display: inline-flex;
