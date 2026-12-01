@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles dmg
+          - name: linux
+            os: ubuntu-22.04
+            rust_targets: ""
+            args: --bundles deb,appimage
+          - name: windows
+            os: windows-latest
+            rust_targets: ""
+            args: --bundles nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux dependencies
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev patchelf file
+
+      - run: npm ci
+
+      - name: Build
+        run: npx tauri build ${{ matrix.args }}
+
+      - name: Collect artifacts (stable file names)
+        shell: bash
+        run: |
+          mkdir -p out
+          B=src-tauri/target
+          case "${{ matrix.name }}" in
+            macos)
+              cp $B/universal-apple-darwin/release/bundle/dmg/*.dmg out/sshy-macos-universal.dmg ;;
+            linux)
+              cp $B/release/bundle/deb/*.deb out/sshy-linux-amd64.deb
+              cp $B/release/bundle/appimage/*.AppImage out/sshy-linux-x86_64.AppImage ;;
+            windows)
+              cp $B/release/bundle/nsis/*-setup.exe out/sshy-windows-x64-setup.exe
+              # Portable: the release exe is self-contained (frontend embedded);
+              # it only needs the WebView2 runtime that ships with Windows 10/11.
+              mkdir portable && cp $B/release/sshy.exe portable/sshy.exe
+              (cd portable && 7z a -tzip ../out/sshy-windows-x64-portable.zip sshy.exe) ;;
+          esac
+          ls -la out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sshy-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            | Platform | Download |
+            |---|---|
+            | Windows (portable) | `sshy-windows-x64-portable.zip` — unzip and run `sshy.exe` |
+            | Windows (installer) | `sshy-windows-x64-setup.exe` |
+            | macOS (Apple Silicon + Intel) | `sshy-macos-universal.dmg` |
+            | Linux | `sshy-linux-x86_64.AppImage` or `sshy-linux-amd64.deb` |
+
+            The macOS build is not notarized: after copying to Applications run
+            `xattr -cr /Applications/sshy.app` (or right-click → Open) the first time.

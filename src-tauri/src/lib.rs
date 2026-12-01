@@ -1,0 +1,271 @@
+mod pty;
+mod sshconfig;
+mod tunnels;
+
+use pty::{PtyEvent, PtyManager, Target};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent, State};
+use tunnels::{TunnelDef, TunnelManager, TunnelsSnapshot};
+
+// ---------------------------------------------------------------------------
+// ssh config
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_hosts() -> Vec<sshconfig::HostEntry> {
+    sshconfig::list_hosts()
+}
+
+#[tauri::command]
+fn ssh_config_path() -> Option<String> {
+    sshconfig::config_path().map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn platform() -> &'static str {
+    std::env::consts::OS
+}
+
+// ---------------------------------------------------------------------------
+// pty
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn pty_spawn(
+    ptys: State<'_, PtyManager>,
+    id: String,
+    target: Target,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<PtyEvent>,
+) -> Result<(), String> {
+    ptys.spawn(id, target, cols, rows, on_event)
+}
+
+#[tauri::command]
+fn pty_write(ptys: State<'_, PtyManager>, id: String, data: String) -> Result<(), String> {
+    ptys.write(&id, data.as_bytes())
+}
+
+/// Raw bytes from xterm's onBinary (e.g. legacy mouse reports >= 0x80),
+/// which must not be re-encoded as UTF-8.
+#[tauri::command]
+fn pty_write_binary(ptys: State<'_, PtyManager>, id: String, data: Vec<u8>) -> Result<(), String> {
+    ptys.write(&id, &data)
+}
+
+#[tauri::command]
+fn pty_resize(ptys: State<'_, PtyManager>, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    ptys.resize(&id, cols, rows)
+}
+
+#[tauri::command]
+fn pty_kill(ptys: State<'_, PtyManager>, id: String) {
+    ptys.kill(&id)
+}
+
+/// Called when the page (re)loads: terminals from a previous page load can
+/// no longer be reached, so don't leave their shells running.
+#[tauri::command]
+fn pty_kill_all(ptys: State<'_, PtyManager>) {
+    ptys.kill_all()
+}
+
+// ---------------------------------------------------------------------------
+// tunnels
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn tunnels_get(t: State<'_, TunnelManager>) -> TunnelsSnapshot {
+    t.snapshot()
+}
+
+#[tauri::command]
+fn tunnel_upsert(t: State<'_, TunnelManager>, def: TunnelDef) -> Result<TunnelDef, String> {
+    t.upsert(def)
+}
+
+#[tauri::command]
+fn tunnel_delete(t: State<'_, TunnelManager>, id: String) {
+    t.delete(&id)
+}
+
+#[tauri::command]
+fn tunnel_set_enabled(t: State<'_, TunnelManager>, id: String, enabled: bool) {
+    t.set_enabled(&id, enabled)
+}
+
+#[tauri::command]
+fn tunnel_restart(t: State<'_, TunnelManager>, id: String) {
+    t.restart(&id)
+}
+
+#[tauri::command]
+fn tunnel_logs(t: State<'_, TunnelManager>, id: String) -> Vec<String> {
+    t.logs(&id)
+}
+
+#[tauri::command]
+fn tunnel_preview(def: TunnelDef) -> Result<String, String> {
+    tunnels::preview(&def)
+}
+
+// ---------------------------------------------------------------------------
+// tiny key/value file store (session layout, scrollback history)
+// ---------------------------------------------------------------------------
+
+fn store_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+    let ok = !name.is_empty()
+        && !name.contains("..")
+        && !name.starts_with('/')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    if !ok {
+        return Err(format!("invalid store key: {name}"));
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("store").join(name))
+}
+
+#[tauri::command]
+fn store_read(app: AppHandle, name: String) -> Result<Option<String>, String> {
+    let p = store_path(&app, &name)?;
+    Ok(std::fs::read_to_string(p).ok())
+}
+
+#[tauri::command]
+fn store_write(app: AppHandle, name: String, content: String) -> Result<(), String> {
+    let p = store_path(&app, &name)?;
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn store_remove(app: AppHandle, name: String) -> Result<(), String> {
+    let p = store_path(&app, &name)?;
+    let _ = std::fs::remove_file(p);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+/// GUI apps on macOS (and some Linux launchers) get a minimal PATH. Pull the
+/// user's login-shell PATH so tools like autossh/cloudflared are found.
+#[cfg(unix)]
+fn fix_path_env() {
+    use std::process::{Command, Stdio};
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let child = Command::new(shell)
+        .args(["-l", "-c", "printf '__SSHY__%s__SSHY__' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else { return };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
+            _ => {
+                let _ = child.kill();
+                return;
+            }
+        }
+    }
+    if let Ok(out) = child.wait_with_output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let path = text.split("__SSHY__").nth(1).unwrap_or("").trim().to_string();
+        if !path.is_empty() {
+            std::env::set_var("PATH", path);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn fix_path_env() {}
+
+/// Detect system sleep/resume by noticing that far more time passed than a
+/// short sleep should take (the process is frozen while suspended).
+fn spawn_wake_detector(app: AppHandle) {
+    std::thread::spawn(move || {
+        const TICK: Duration = Duration::from_secs(5);
+        let mut last_wall = SystemTime::now();
+        let mut last_mono = Instant::now();
+        loop {
+            std::thread::sleep(TICK);
+            let wall = SystemTime::now()
+                .duration_since(last_wall)
+                .unwrap_or_default();
+            let mono = last_mono.elapsed();
+            if wall.max(mono) > TICK + Duration::from_secs(10) {
+                if let Some(t) = app.try_state::<TunnelManager>() {
+                    t.on_resume();
+                }
+                let _ = app.emit("system-resumed", wall.max(mono).as_secs());
+            }
+            last_wall = SystemTime::now();
+            last_mono = Instant::now();
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    fix_path_env();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(PtyManager::default())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            let tunnels = TunnelManager::new(app.handle().clone(), dir.join("tunnels.json"));
+            tunnels.start_enabled();
+            app.manage(tunnels);
+            spawn_wake_detector(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_hosts,
+            ssh_config_path,
+            platform,
+            pty_spawn,
+            pty_write,
+            pty_write_binary,
+            pty_resize,
+            pty_kill,
+            pty_kill_all,
+            tunnels_get,
+            tunnel_upsert,
+            tunnel_delete,
+            tunnel_set_enabled,
+            tunnel_restart,
+            tunnel_logs,
+            tunnel_preview,
+            store_read,
+            store_write,
+            store_remove,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building sshy");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(t) = handle.try_state::<TunnelManager>() {
+                t.shutdown();
+            }
+            if let Some(p) = handle.try_state::<PtyManager>() {
+                p.kill_all();
+            }
+        }
+    });
+}

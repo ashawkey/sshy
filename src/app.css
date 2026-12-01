@@ -1,0 +1,363 @@
+/* sshy — liquid glass design system (light by default, dark follows the OS
+   unless the user picks a theme explicitly via data-theme). */
+
+:root {
+  color-scheme: light;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+
+  --bg: #eef1f6;
+  --blob-1: rgba(120, 160, 255, 0.45);
+  --blob-2: rgba(255, 170, 210, 0.35);
+  --blob-3: rgba(120, 230, 210, 0.35);
+
+  --glass: rgba(255, 255, 255, 0.58);
+  --glass-strong: rgba(255, 255, 255, 0.82);
+  --glass-soft: rgba(255, 255, 255, 0.45);
+  --glass-border: rgba(255, 255, 255, 0.75);
+  --glass-shine: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(255, 255, 255, 0.25);
+  --shadow: 0 10px 34px rgba(30, 40, 80, 0.12), 0 1px 3px rgba(30, 40, 80, 0.06);
+  --shadow-lg: 0 24px 64px rgba(30, 40, 80, 0.22);
+  --blur: blur(28px) saturate(180%);
+
+  --text: #10131a;
+  --text-2: #4a5160;
+  --text-3: #8a91a0;
+  --hover: rgba(15, 23, 42, 0.06);
+  --active: rgba(15, 23, 42, 0.1);
+  --line: rgba(15, 23, 42, 0.08);
+  --surface: rgba(255, 255, 255, 0.7);
+  --code-bg: rgba(246, 248, 251, 0.85);
+  --popover: #fafbfd;
+  --term-bg: #fbfcfe;
+
+  --accent: #0a7aff;
+  --accent-soft: rgba(10, 122, 255, 0.12);
+  --accent-text: #ffffff;
+  --green: #1f9d55;
+  --orange: #e58a00;
+  --red: #e5383b;
+  --purple: #8e5cf0;
+
+  --radius: 20px;
+  --radius-md: 14px;
+  --radius-sm: 10px;
+  --gap: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0a0c11;
+    --blob-1: rgba(60, 90, 220, 0.32);
+    --blob-2: rgba(150, 60, 170, 0.22);
+    --blob-3: rgba(20, 140, 130, 0.22);
+    --glass: rgba(30, 33, 42, 0.55);
+    --glass-strong: rgba(34, 37, 47, 0.86);
+    --glass-soft: rgba(255, 255, 255, 0.04);
+    --glass-border: rgba(255, 255, 255, 0.1);
+    --glass-shine: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.02);
+    --shadow: 0 10px 34px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.6);
+    --text: #eef0f5;
+    --text-2: #a9b0bf;
+    --text-3: #6d7485;
+    --hover: rgba(255, 255, 255, 0.06);
+    --active: rgba(255, 255, 255, 0.11);
+    --line: rgba(255, 255, 255, 0.08);
+    --surface: rgba(255, 255, 255, 0.04);
+    --code-bg: rgba(0, 0, 0, 0.3);
+    --popover: #20232c;
+    --term-bg: #11141b;
+    --accent: #3b93ff;
+    --accent-soft: rgba(59, 147, 255, 0.18);
+    --green: #3ccf7a;
+    --orange: #ffad33;
+    --red: #ff6166;
+    --purple: #b28bff;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0a0c11;
+  --blob-1: rgba(60, 90, 220, 0.32);
+  --blob-2: rgba(150, 60, 170, 0.22);
+  --blob-3: rgba(20, 140, 130, 0.22);
+  --glass: rgba(30, 33, 42, 0.55);
+  --glass-strong: rgba(34, 37, 47, 0.86);
+  --glass-soft: rgba(255, 255, 255, 0.04);
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --glass-shine: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.02);
+  --shadow: 0 10px 34px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.6);
+  --text: #eef0f5;
+  --text-2: #a9b0bf;
+  --text-3: #6d7485;
+  --hover: rgba(255, 255, 255, 0.06);
+  --active: rgba(255, 255, 255, 0.11);
+  --line: rgba(255, 255, 255, 0.08);
+  --surface: rgba(255, 255, 255, 0.04);
+  --code-bg: rgba(0, 0, 0, 0.3);
+  --popover: #20232c;
+  --term-bg: #11141b;
+  --accent: #3b93ff;
+  --accent-soft: rgba(59, 147, 255, 0.18);
+  --green: #3ccf7a;
+  --orange: #ffad33;
+  --red: #ff6166;
+  --purple: #b28bff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  font: 13px/1.5 var(--font);
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+/* Soft coloured light behind the glass. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: -20%;
+  z-index: -1;
+  background:
+    radial-gradient(40% 35% at 15% 20%, var(--blob-1), transparent 70%),
+    radial-gradient(35% 35% at 85% 15%, var(--blob-2), transparent 70%),
+    radial-gradient(45% 40% at 70% 90%, var(--blob-3), transparent 70%);
+  filter: blur(20px);
+  pointer-events: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+code,
+pre,
+.mono {
+  font-family: var(--mono);
+}
+a {
+  color: var(--accent);
+}
+::selection {
+  background: var(--accent-soft);
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--active);
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.glass {
+  position: relative;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow), var(--glass-shine);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass {
+    background: var(--glass-strong);
+  }
+}
+
+/* ---------- buttons ---------- */
+
+.icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  color: var(--text-2);
+  transition:
+    background 0.15s,
+    color 0.15s,
+    transform 0.1s;
+}
+.icon-btn.sm {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.icon-btn.danger:hover:not(:disabled),
+.icon-btn.danger.active {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 550;
+  white-space: nowrap;
+  transition:
+    background 0.15s,
+    transform 0.1s;
+}
+.btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+}
+.btn:disabled {
+  opacity: 0.5;
+}
+
+input,
+select,
+textarea {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+  padding: 7px 11px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+
+.dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.dot.ok,
+.dot.running,
+.dot.connected {
+  background: var(--green);
+}
+.dot.warn,
+.dot.retrying,
+.dot.reconnecting {
+  background: var(--orange);
+}
+.dot.connecting {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.dot.waiting {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+.dot.error {
+  background: var(--red);
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* xterm fills its slot; the slot paints the terminal background. */
+.xterm-host {
+  position: absolute;
+  inset: 8px 4px 4px 10px;
+}
+.xterm-host .xterm,
+.xterm-host .xterm-viewport {
+  background: transparent !important;
+}
+.xterm-host .xterm {
+  height: 100%;
+}
+.xterm .xterm-scrollable-element > .scrollbar > .slider {
+  border-radius: 6px;
+}
+.xterm .xterm-scrollable-element > .shadow.top {
+  box-shadow: none;
+}
