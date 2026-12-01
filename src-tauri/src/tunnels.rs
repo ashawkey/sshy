@@ -1,0 +1,881 @@
+//! Persistent tunnels / background commands with supervision:
+//! each enabled tunnel runs as a child process that is restarted with
+//! backoff whenever it exits, and force-restarted after system wake.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelKind {
+    /// ssh -L [bind:]listen_port:target_host:target_port
+    Local,
+    /// ssh -R [bind:]listen_port:target_host:target_port
+    Remote,
+    /// ssh -D [bind:]listen_port (SOCKS proxy)
+    Dynamic,
+    /// Arbitrary command; `{host}` is substituted.
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelDef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub host: String,
+    pub kind: TunnelKind,
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Local port for -L/-D, remote port for -R. For custom commands it is an
+    /// optional local port used to probe readiness.
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub target_port: Option<u16>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStatus {
+    pub id: String,
+    /// stopped | connecting | running | retrying | error
+    pub state: &'static str,
+    pub message: Option<String>,
+    pub pid: Option<u32>,
+    pub since: Option<u64>,
+    pub retry_at: Option<u64>,
+    pub restarts: u32,
+}
+
+impl TunnelStatus {
+    fn stopped(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            state: "stopped",
+            message: None,
+            pid: None,
+            since: None,
+            retry_at: None,
+            restarts: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelsSnapshot {
+    pub defs: Vec<TunnelDef>,
+    pub statuses: Vec<TunnelStatus>,
+}
+
+struct Runtime {
+    generation: u64,
+    child: Option<Child>,
+    kick: bool,
+    status: TunnelStatus,
+    logs: VecDeque<String>,
+    /// Incremented per spawned process; stderr readers tag lines with it.
+    run: u64,
+    /// Last stderr line of the current run (the most useful failure reason).
+    last_err: Option<String>,
+}
+
+struct State {
+    defs: Vec<TunnelDef>,
+    rt: HashMap<String, Runtime>,
+}
+
+#[derive(Clone)]
+pub struct TunnelManager {
+    state: Arc<Mutex<State>>,
+    app: AppHandle,
+    path: PathBuf,
+    /// pid + command line of every spawned child, so that orphans left by a
+    /// crash / force-quit can be cleaned up on the next launch.
+    pids: Arc<Mutex<HashMap<String, PidEntry>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PidEntry {
+    pid: u32,
+    cmd: String,
+}
+
+/// Kill processes from a previous run that are still alive and still running
+/// exactly the command we started (guards against pid reuse).
+#[cfg(unix)]
+fn kill_orphans(entries: &HashMap<String, PidEntry>) {
+    for e in entries.values() {
+        let out = Command::new("ps")
+            .args(["-o", "command=", "-p", &e.pid.to_string()])
+            .output();
+        let Ok(out) = out else { continue };
+        if String::from_utf8_lossy(&out.stdout).trim() == e.cmd {
+            unsafe {
+                libc::kill(e.pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_orphans(_entries: &HashMap<String, PidEntry>) {}
+
+const BACKOFF: [u64; 6] = [1, 2, 5, 10, 20, 30];
+const MAX_LOG_LINES: usize = 200;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("t{:x}{:x}", now_ms(), n)
+}
+
+// ---------------------------------------------------------------------------
+// Command construction
+// ---------------------------------------------------------------------------
+
+/// ssh flags that take a value.
+const SSH_ARG_OPTS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+fn is_ssh(program: &str) -> bool {
+    let base = std::path::Path::new(program)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    base == "ssh" || base == "ssh.exe"
+}
+
+/// Make an ssh invocation suitable for supervision: drop `-f` (we must own
+/// the process), ensure `-N` when there is no remote command, and add
+/// keep-alive / fail-fast options unless the user set them explicitly.
+fn normalize_ssh(args: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut user_opts: Vec<String> = Vec::new();
+    let mut has_n = false;
+    let mut dest_seen = false;
+    let mut has_remote_cmd = false;
+    let mut expect_value: Option<char> = None;
+
+    for a in args {
+        if let Some(flag) = expect_value.take() {
+            if flag == 'o' {
+                user_opts.push(a.split(['=', ' ']).next().unwrap_or("").to_ascii_lowercase());
+            }
+            out.push(a);
+            continue;
+        }
+        if dest_seen {
+            has_remote_cmd = true;
+            out.push(a);
+            continue;
+        }
+        if a.len() > 1 && a.starts_with('-') && a != "--" {
+            let mut cluster = String::from("-");
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                if SSH_ARG_OPTS.contains(c) {
+                    cluster.push(c);
+                    let rest: String = chars[i + 1..].iter().collect();
+                    if rest.is_empty() {
+                        expect_value = Some(c);
+                    } else {
+                        if c == 'o' {
+                            user_opts.push(
+                                rest.split(['=', ' ']).next().unwrap_or("").to_ascii_lowercase(),
+                            );
+                        }
+                        cluster.push_str(&rest);
+                    }
+                    break;
+                }
+                match c {
+                    'f' => {}
+                    'N' | 'W' => {
+                        has_n = true;
+                        cluster.push(c);
+                    }
+                    _ => cluster.push(c),
+                }
+                i += 1;
+            }
+            if cluster.len() > 1 {
+                out.push(cluster);
+            }
+            continue;
+        }
+        dest_seen = a != "--" || dest_seen;
+        out.push(a);
+    }
+
+    let mut inject: Vec<String> = Vec::new();
+    for (k, v) in [
+        ("ExitOnForwardFailure", "yes"),
+        ("ServerAliveInterval", "10"),
+        ("ServerAliveCountMax", "3"),
+        ("ConnectTimeout", "10"),
+        ("BatchMode", "yes"),
+    ] {
+        if !user_opts.iter().any(|o| o == &k.to_ascii_lowercase()) {
+            inject.push("-o".into());
+            inject.push(format!("{k}={v}"));
+        }
+    }
+    if !has_n && !has_remote_cmd {
+        inject.push("-N".into());
+    }
+    inject.extend(out);
+    inject
+}
+
+fn spec(bind: &Option<String>, rest: String) -> String {
+    match bind.as_deref().map(str::trim) {
+        Some(b) if !b.is_empty() => format!("{b}:{rest}"),
+        _ => rest,
+    }
+}
+
+pub fn build_command(def: &TunnelDef) -> Result<(String, Vec<String>), String> {
+    let need = |v: Option<u16>, what: &str| v.ok_or_else(|| format!("{what} is required"));
+    let target_host = def
+        .target_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost")
+        .to_string();
+    let host = def.host.trim().to_string();
+    if host.is_empty() && def.kind != TunnelKind::Custom {
+        return Err("host is required".into());
+    }
+
+    let (program, args): (String, Vec<String>) = match def.kind {
+        TunnelKind::Local | TunnelKind::Remote => {
+            let lp = need(def.listen_port, "listen port")?;
+            let tp = need(def.target_port, "target port")?;
+            let flag = if def.kind == TunnelKind::Local { "-L" } else { "-R" };
+            (
+                "ssh".into(),
+                vec![
+                    flag.into(),
+                    spec(&def.bind, format!("{lp}:{target_host}:{tp}")),
+                    host,
+                ],
+            )
+        }
+        TunnelKind::Dynamic => {
+            let lp = need(def.listen_port, "listen port")?;
+            (
+                "ssh".into(),
+                vec!["-D".into(), spec(&def.bind, lp.to_string()), host],
+            )
+        }
+        TunnelKind::Custom => {
+            let raw = def.command.as_deref().unwrap_or("").trim();
+            if raw.is_empty() {
+                return Err("command is required".into());
+            }
+            let replaced = raw.replace("{host}", &host);
+            let mut parts = shlex::split(&replaced).ok_or("could not parse command (unbalanced quotes?)")?;
+            if parts.is_empty() {
+                return Err("command is required".into());
+            }
+            let program = parts.remove(0);
+            (program, parts)
+        }
+    };
+
+    if is_ssh(&program) {
+        Ok((program, normalize_ssh(args)))
+    } else {
+        Ok((program, args))
+    }
+}
+
+/// POSIX-quote only when needed, so previews stay readable.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-+=/:.,@%{}".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+pub fn preview(def: &TunnelDef) -> Result<String, String> {
+    let (p, a) = build_command(def)?;
+    Ok(std::iter::once(&p)
+        .chain(a.iter())
+        .map(|s| shell_quote(s))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Local address to probe to decide that a tunnel is up.
+fn probe_addr(def: &TunnelDef) -> Option<SocketAddr> {
+    let port = def.listen_port?;
+    if def.kind == TunnelKind::Remote {
+        return None;
+    }
+    let host = match def.bind.as_deref().map(str::trim) {
+        Some("") | None | Some("*") | Some("0.0.0.0") | Some("localhost") => "127.0.0.1",
+        Some("::") => "::1",
+        Some(b) => b,
+    };
+    let host = host.trim_matches(['[', ']']);
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
+// ---------------------------------------------------------------------------
+// Manager
+// ---------------------------------------------------------------------------
+
+impl TunnelManager {
+    pub fn new(app: AppHandle, path: PathBuf) -> Self {
+        let defs: Vec<TunnelDef> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut rt = HashMap::new();
+        for d in &defs {
+            rt.insert(d.id.clone(), Runtime::new(&d.id));
+        }
+        let pid_path = path.with_file_name("tunnel-pids.json");
+        if let Some(old) = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, PidEntry>>(&s).ok())
+        {
+            kill_orphans(&old);
+            let _ = std::fs::remove_file(&pid_path);
+        }
+        Self {
+            state: Arc::new(Mutex::new(State { defs, rt })),
+            app,
+            path,
+            pids: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn record_pid(&self, id: &str, pid: u32, cmd: String) {
+        let mut pids = self.pids.lock().unwrap();
+        pids.insert(id.to_string(), PidEntry { pid, cmd });
+        if let Ok(json) = serde_json::to_string(&*pids) {
+            let _ = std::fs::write(self.path.with_file_name("tunnel-pids.json"), json);
+        }
+    }
+
+    /// Start every tunnel that was enabled when the app last ran.
+    pub fn start_enabled(&self) {
+        let ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.defs.iter().filter(|d| d.enabled).map(|d| d.id.clone()).collect()
+        };
+        for id in ids {
+            self.start(&id);
+        }
+    }
+
+    fn save(&self, st: &State) {
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&st.defs) {
+            let tmp = self.path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+    }
+
+    fn emit(&self, status: &TunnelStatus) {
+        let _ = self.app.emit("tunnel-status", status);
+    }
+
+    pub fn snapshot(&self) -> TunnelsSnapshot {
+        let st = self.state.lock().unwrap();
+        TunnelsSnapshot {
+            defs: st.defs.clone(),
+            statuses: st
+                .defs
+                .iter()
+                .map(|d| {
+                    st.rt
+                        .get(&d.id)
+                        .map(|r| r.status.clone())
+                        .unwrap_or_else(|| TunnelStatus::stopped(&d.id))
+                })
+                .collect(),
+        }
+    }
+
+    pub fn logs(&self, id: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        st.rt
+            .get(id)
+            .map(|r| r.logs.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn upsert(&self, mut def: TunnelDef) -> Result<TunnelDef, String> {
+        build_command(&def)?; // validate
+        if def.id.is_empty() {
+            def.id = new_id();
+        }
+        if def.name.trim().is_empty() {
+            def.name = match def.kind {
+                TunnelKind::Local => format!("L {}", def.listen_port.unwrap_or(0)),
+                TunnelKind::Remote => format!("R {}", def.listen_port.unwrap_or(0)),
+                TunnelKind::Dynamic => format!("SOCKS {}", def.listen_port.unwrap_or(0)),
+                TunnelKind::Custom => "command".into(),
+            };
+        }
+        let restart;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(existing) = st.defs.iter_mut().find(|d| d.id == def.id) {
+                *existing = def.clone();
+            } else {
+                st.defs.push(def.clone());
+            }
+            st.rt
+                .entry(def.id.clone())
+                .or_insert_with(|| Runtime::new(&def.id));
+            restart = def.enabled;
+            self.save(&st);
+        }
+        if restart {
+            self.start(&def.id);
+        } else {
+            self.stop_runtime(&def.id);
+        }
+        Ok(def)
+    }
+
+    pub fn delete(&self, id: &str) {
+        self.stop_runtime(id);
+        let mut st = self.state.lock().unwrap();
+        st.defs.retain(|d| d.id != id);
+        st.rt.remove(id);
+        self.save(&st);
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(d) = st.defs.iter_mut().find(|d| d.id == id) {
+                d.enabled = enabled;
+            }
+            self.save(&st);
+        }
+        if enabled {
+            self.start(id);
+        } else {
+            self.stop_runtime(id);
+        }
+    }
+
+    /// Force-restart a running tunnel (or start it if it isn't running).
+    pub fn restart(&self, id: &str) {
+        let enabled = {
+            let st = self.state.lock().unwrap();
+            st.defs.iter().any(|d| d.id == id && d.enabled)
+        };
+        if enabled {
+            self.start(id);
+        }
+    }
+
+    /// Called after the system wakes up: existing TCP connections are most
+    /// likely dead, so kill and restart every active tunnel immediately.
+    pub fn on_resume(&self) {
+        let mut st = self.state.lock().unwrap();
+        for r in st.rt.values_mut() {
+            if r.status.state != "stopped" && r.status.state != "error" {
+                r.kick = true;
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap();
+        for r in st.rt.values_mut() {
+            r.generation += 1;
+            if let Some(mut c) = r.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        let _ = std::fs::remove_file(self.path.with_file_name("tunnel-pids.json"));
+    }
+
+    fn stop_runtime(&self, id: &str) {
+        let status = {
+            let mut st = self.state.lock().unwrap();
+            let Some(r) = st.rt.get_mut(id) else { return };
+            r.generation += 1;
+            if let Some(mut c) = r.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            r.status = TunnelStatus::stopped(id);
+            r.status.clone()
+        };
+        self.emit(&status);
+    }
+
+    fn start(&self, id: &str) {
+        let generation = {
+            let mut st = self.state.lock().unwrap();
+            let Some(r) = st.rt.get_mut(id) else { return };
+            r.generation += 1;
+            if let Some(mut c) = r.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            r.kick = false;
+            r.status.restarts = 0;
+            r.generation
+        };
+        let this = self.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || this.supervise(id, generation));
+    }
+
+    /// Update the status if this supervisor is still current. Returns false if
+    /// the supervisor has been superseded and must exit.
+    fn set_status(&self, id: &str, gen: u64, f: impl FnOnce(&mut TunnelStatus)) -> bool {
+        let status = {
+            let mut st = self.state.lock().unwrap();
+            let Some(r) = st.rt.get_mut(id) else { return false };
+            if r.generation != gen {
+                return false;
+            }
+            f(&mut r.status);
+            r.status.clone()
+        };
+        self.emit(&status);
+        true
+    }
+
+    fn log_stderr(&self, id: &str, run: u64, line: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(r) = st.rt.get_mut(id) {
+            if r.run == run {
+                r.last_err = Some(line.clone());
+            }
+            if r.logs.len() >= MAX_LOG_LINES {
+                r.logs.pop_front();
+            }
+            r.logs.push_back(line);
+        }
+    }
+
+    fn log(&self, id: &str, line: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(r) = st.rt.get_mut(id) {
+            if r.logs.len() >= MAX_LOG_LINES {
+                r.logs.pop_front();
+            }
+            r.logs.push_back(line);
+        }
+    }
+
+    fn supervise(&self, id: String, gen: u64) {
+        let mut backoff_idx = 0usize;
+        loop {
+            let def = {
+                let st = self.state.lock().unwrap();
+                match (st.defs.iter().find(|d| d.id == id), st.rt.get(&id)) {
+                    (Some(d), Some(r)) if r.generation == gen => d.clone(),
+                    _ => return,
+                }
+            };
+            let (program, args) = match build_command(&def) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.set_status(&id, gen, |s| {
+                        s.state = "error";
+                        s.message = Some(e);
+                        s.pid = None;
+                    });
+                    return;
+                }
+            };
+
+            let mut cmd = Command::new(&program);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            // Linux: have the kernel SIGTERM the child if sshy dies abruptly.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+
+            let started = Instant::now();
+            let spawn_result = cmd.spawn();
+            let exit_message: String = match spawn_result {
+                Err(e) => format!("failed to start `{program}`: {e}"),
+                Ok(mut child) => {
+                    let pid = child.id();
+                    self.record_pid(
+                        &id,
+                        pid,
+                        std::iter::once(&program).chain(args.iter()).cloned().collect::<Vec<_>>().join(" "),
+                    );
+                    let run = {
+                        let mut st = self.state.lock().unwrap();
+                        match st.rt.get_mut(&id) {
+                            Some(r) => {
+                                r.run += 1;
+                                r.last_err = None;
+                                r.run
+                            }
+                            None => 0,
+                        }
+                    };
+                    if let Some(stderr) = child.stderr.take() {
+                        let this = self.clone();
+                        let id = id.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                let line = line.trim_end().to_string();
+                                if !line.is_empty() {
+                                    this.log_stderr(&id, run, line);
+                                }
+                            }
+                        });
+                    }
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        let Some(r) = st.rt.get_mut(&id) else {
+                            let _ = child.kill();
+                            return;
+                        };
+                        if r.generation != gen {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return;
+                        }
+                        r.child = Some(child);
+                    }
+                    self.log(&id, format!("$ {}", preview(&def).unwrap_or_default()));
+                    if !self.set_status(&id, gen, |s| {
+                        s.state = "connecting";
+                        s.message = None;
+                        s.pid = Some(pid);
+                        s.since = Some(now_ms());
+                        s.retry_at = None;
+                    }) {
+                        return;
+                    }
+
+                    let probe = probe_addr(&def);
+                    let mut up = false;
+                    // Monitor loop.
+                    loop {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let exited = {
+                            let mut st = self.state.lock().unwrap();
+                            let Some(r) = st.rt.get_mut(&id) else { return };
+                            if r.generation != gen {
+                                return; // stop()/start() already killed the child
+                            }
+                            if r.kick {
+                                r.kick = false;
+                                if let Some(mut c) = r.child.take() {
+                                    let _ = c.kill();
+                                    let _ = c.wait();
+                                }
+                                backoff_idx = 0;
+                                Some("restarted after system wake".to_string())
+                            } else {
+                                match r.child.as_mut().map(|c| c.try_wait()) {
+                                    Some(Ok(Some(status))) => {
+                                        r.child = None;
+                                        let what = match status.code() {
+                                            Some(c) => format!("exited with code {c}"),
+                                            None => "terminated by a signal".to_string(),
+                                        };
+                                        Some(match r.last_err.take() {
+                                            Some(l) => format!("{what}: {l}"),
+                                            None => what,
+                                        })
+                                    }
+                                    Some(Ok(None)) => None,
+                                    Some(Err(e)) => {
+                                        r.child = None;
+                                        Some(e.to_string())
+                                    }
+                                    None => Some("process lost".into()),
+                                }
+                            }
+                        };
+                        if let Some(msg) = exited {
+                            break msg;
+                        }
+                        if !up {
+                            let ready = match probe {
+                                Some(addr) => {
+                                    TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+                                        .is_ok()
+                                }
+                                None => started.elapsed() > Duration::from_secs(3),
+                            };
+                            if ready {
+                                up = true;
+                                if !self.set_status(&id, gen, |s| {
+                                    s.state = "running";
+                                    s.since = Some(now_ms());
+                                }) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            if started.elapsed() > Duration::from_secs(30) {
+                backoff_idx = 0;
+            }
+            let delay = if exit_message.starts_with("restarted after") {
+                0
+            } else {
+                BACKOFF[backoff_idx.min(BACKOFF.len() - 1)]
+            };
+            backoff_idx += 1;
+            self.log(&id, format!("[sshy] {exit_message}; retrying in {delay}s"));
+            if !self.set_status(&id, gen, |s| {
+                s.state = "retrying";
+                s.message = Some(exit_message);
+                s.pid = None;
+                s.retry_at = Some(now_ms() + delay * 1000);
+                s.restarts += 1;
+            }) {
+                return;
+            }
+
+            // Interruptible wait.
+            let deadline = Instant::now() + Duration::from_secs(delay);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                let mut st = self.state.lock().unwrap();
+                let Some(r) = st.rt.get_mut(&id) else { return };
+                if r.generation != gen {
+                    return;
+                }
+                if r.kick {
+                    r.kick = false;
+                    backoff_idx = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Runtime {
+    fn new(id: &str) -> Self {
+        Self {
+            generation: 0,
+            child: None,
+            kick: false,
+            status: TunnelStatus::stopped(id),
+            logs: VecDeque::new(),
+            run: 0,
+            last_err: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn def(kind: TunnelKind) -> TunnelDef {
+        TunnelDef {
+            id: "x".into(),
+            name: "x".into(),
+            host: "gpu".into(),
+            kind,
+            bind: None,
+            listen_port: Some(8888),
+            target_host: None,
+            target_port: Some(8889),
+            command: None,
+            enabled: false,
+        }
+    }
+
+    #[test]
+    fn strips_f_and_keeps_values() {
+        let out = normalize_ssh(s(&["-fND", "1080", "-o", "BatchMode=no", "gpu"]));
+        assert!(!out.contains(&"-fND".to_string()));
+        assert!(out.ends_with(&s(&["-ND", "1080", "-o", "BatchMode=no", "gpu"])));
+        assert!(!out.contains(&"BatchMode=yes".to_string()));
+        assert!(!out.contains(&"-N".to_string()));
+    }
+
+    #[test]
+    fn adds_n_without_remote_command() {
+        let out = normalize_ssh(s(&["-L", "1:a:2", "gpu"]));
+        assert!(out.contains(&"-N".to_string()));
+        let out = normalize_ssh(s(&["gpu", "tail", "-f", "log"]));
+        assert!(!out.contains(&"-N".to_string()));
+        assert!(out.ends_with(&s(&["gpu", "tail", "-f", "log"])));
+    }
+
+    #[test]
+    fn builds_kinds() {
+        let (p, a) = build_command(&def(TunnelKind::Local)).unwrap();
+        assert_eq!(p, "ssh");
+        assert!(a.ends_with(&s(&["-L", "8888:localhost:8889", "gpu"])));
+        let (_, a) = build_command(&def(TunnelKind::Dynamic)).unwrap();
+        assert!(a.ends_with(&s(&["-D", "8888", "gpu"])));
+        let mut c = def(TunnelKind::Custom);
+        c.command = Some("ssh -f -N -D 1080 {host}".into());
+        let (_, a) = build_command(&c).unwrap();
+        assert!(a.ends_with(&s(&["-N", "-D", "1080", "gpu"])));
+        assert!(!a.contains(&"-f".to_string()));
+    }
+}

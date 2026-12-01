@@ -1,0 +1,48 @@
+# sshy
+
+A deliberately tiny SSH terminal + tunnel manager (Tauri 2 + Svelte 5 + xterm.js).
+
+- Sidebar lists hosts from `~/.ssh/config` (with `Include`) plus a local terminal; collapsible.
+- Each host has its own browser-style terminal tabs, plus a pinned **Tunnels** tab.
+- Tunnels: local forward (`-L`), SOCKS (`-D`), remote forward (`-R`) or any custom command
+  (`{host}` substituted). They are supervised: restarted with backoff on exit, force-restarted after
+  system sleep/wake, and the enabled ones start with the app.
+- Terminals auto-reconnect when ssh drops (exit code 255), layout + scrollback are restored on restart.
+
+All connections go through the system `ssh` binary, so your ssh config, agent, keys, ProxyJump etc. just work.
+
+## Develop
+
+Prerequisites: Node 18+, Rust (stable), and on Linux the WebKitGTK dev packages:
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+  libayatana-appindicator3-dev librsvg2-dev
+```
+
+```sh
+npm install
+npm run tauri dev       # run the app
+npm run tauri build     # build a bundle for the current OS
+```
+
+`preview.html` renders the UI in a normal browser with mocked backend (`npx vite`, then open
+`/preview.html?view=tunnels`), handy for styling work.
+
+## Shortcuts
+
+macOS uses `Cmd`, Linux/Windows use `Ctrl+Shift` (so `Ctrl+W/T` still reach the shell).
+
+| Action | Keys |
+|---|---|
+| New terminal tab | `Mod+T` |
+| Close tab | `Mod+W` |
+| Toggle sidebar | `Mod+B` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
+| Jump to tab (1 = Tunnels, 9 = last) | `Mod+1..9` |
+| Copy / paste (Linux, Windows) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+
+## Data
+
+Stored under the app's data/config dirs (e.g. `~/.config/dev.sshy.app` and `~/.local/share/dev.sshy.app` on Linux):
+`tunnels.json`, `store/session.json`, `store/history/<tab>.txt`.
