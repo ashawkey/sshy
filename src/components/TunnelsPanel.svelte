@@ -142,7 +142,7 @@
   </header>
 
   {#if !app.tunnels.length}
-    <div class="empty glass">
+    <div class="empty">
       <Icon name="tunnel" size={28} />
       <h3>No tunnels yet</h3>
       <p>
@@ -239,16 +239,17 @@
     align-items: flex-end;
     justify-content: space-between;
     gap: 14px;
-    margin-bottom: 18px;
+    margin-bottom: 14px;
   }
   h2 {
-    margin: 0 0 4px;
+    margin: 0 0 2px;
     font-size: 19px;
     font-weight: 650;
+    letter-spacing: -0.01em;
   }
   header p {
     margin: 0;
-    color: var(--muted);
+    color: var(--text-2);
   }
   .adds {
     display: flex;
@@ -262,11 +263,18 @@
     gap: 6px;
     padding: 36px 24px;
     text-align: center;
-    color: var(--muted);
+    color: var(--text-2);
+    background: var(--glass-soft);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: none;
   }
   .empty h3 {
     margin: 6px 0 0;
     color: var(--text);
+    text-transform: none;
+    font-size: 14px;
+    letter-spacing: 0;
   }
   .empty p {
     max-width: 520px;
@@ -274,7 +282,6 @@
     margin: 0;
   }
   code {
-    font-family: var(--mono);
     font-size: 12px;
     color: var(--text);
   }
@@ -288,33 +295,41 @@
     margin: 0 0 8px 4px;
     font-size: 12px;
     font-weight: 600;
-    color: var(--muted);
-    letter-spacing: 0.02em;
+    color: var(--text-2);
   }
   .chip {
-    padding: 1px 7px;
+    padding: 0 7px;
     border-radius: 999px;
-    font-size: 10px;
-    background: rgba(130, 168, 255, 0.22);
-    color: #cfdcff;
+    font-size: 10.5px;
+    line-height: 16px;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .rows {
-    --radius: 16px;
     padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--glass-strong);
   }
   .row {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 14px;
     padding: 10px 10px 10px 12px;
-    border-radius: 12px;
+    border-radius: 11px;
     transition: background 0.15s;
   }
   .row:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--hover);
   }
-  .row + .row {
-    box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.06);
+  .row + .row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 12px;
+    height: 1px;
+    background: var(--line);
   }
   .row.off .info {
     opacity: 0.6;
@@ -333,36 +348,35 @@
     font-weight: 600;
   }
   .kind {
-    padding: 1px 7px;
+    --k: var(--text-2);
+    padding: 0 7px;
     border-radius: 6px;
     font-size: 10.5px;
     font-weight: 600;
-    background: rgba(255, 255, 255, 0.1);
-    color: var(--muted);
+    line-height: 17px;
+    color: var(--k);
+    background: color-mix(in srgb, var(--k) 13%, transparent);
   }
   .kind.local {
-    background: rgba(130, 168, 255, 0.2);
-    color: #c9d8ff;
+    --k: var(--accent);
   }
   .kind.dynamic {
-    background: rgba(95, 224, 160, 0.18);
-    color: #b6f3d3;
+    --k: var(--green);
   }
   .kind.remote {
-    background: rgba(255, 150, 200, 0.18);
-    color: #ffd0e6;
+    --k: var(--purple);
   }
   .status {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--text-2);
   }
   .line2 {
     margin-top: 3px;
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--text-2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -372,47 +386,48 @@
   .msg {
     margin-top: 4px;
     font-size: 11.5px;
-    color: var(--warn);
+    color: var(--orange);
     user-select: text;
     -webkit-user-select: text;
   }
   .msg.error {
-    color: var(--err);
+    color: var(--red);
   }
   .actions {
     display: flex;
     gap: 2px;
   }
   .icon-btn.on {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--active);
     color: var(--text);
   }
   .icon-btn.confirm {
-    background: rgba(255, 107, 129, 0.22);
-    color: var(--err);
+    background: color-mix(in srgb, var(--red) 14%, transparent);
+    color: var(--red);
   }
   .logs {
     margin: 0 8px 8px;
     padding: 10px 12px;
     max-height: 220px;
     overflow: auto;
-    border-radius: 10px;
-    background: rgba(0, 0, 0, 0.35);
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    border: 1px solid var(--line);
     font-size: 11.5px;
     line-height: 1.5;
-    color: #c9d0e4;
+    color: var(--text-2);
     white-space: pre-wrap;
     word-break: break-all;
     user-select: text;
     -webkit-user-select: text;
   }
 
-  /* iOS-style glass toggle */
+  /* iOS-style toggle */
   .switch {
     position: relative;
     flex: none;
-    width: 40px;
-    height: 24px;
+    width: 38px;
+    height: 22px;
     cursor: pointer;
   }
   .switch input {
@@ -426,8 +441,7 @@
     position: absolute;
     inset: 0;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.14);
-    box-shadow: inset 0 0 0 1px var(--glass-line);
+    background: var(--active);
     transition: background 0.2s;
     pointer-events: none;
   }
@@ -436,17 +450,21 @@
     position: absolute;
     top: 2px;
     left: 2px;
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
-    background: linear-gradient(180deg, #fff, #dfe5f5);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    background: #fff;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
     transition: transform 0.2s cubic-bezier(0.3, 1.4, 0.5, 1);
   }
   .switch input:checked + span {
-    background: linear-gradient(180deg, #6fe6a8, #3fc884);
+    background: var(--green);
   }
   .switch input:checked + span::after {
     transform: translateX(16px);
+  }
+  .switch input:focus-visible + span {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>

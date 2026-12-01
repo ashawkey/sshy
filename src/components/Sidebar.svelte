@@ -49,6 +49,11 @@
     return null;
   }
 
+  const themeIcon = $derived(app.theme === "light" ? "sun" : app.theme === "dark" ? "moon" : "sunMoon");
+  const themeLabel = $derived(
+    app.theme === "system" ? "Theme: follow system" : app.theme === "light" ? "Theme: light" : "Theme: dark",
+  );
+
   async function refresh() {
     refreshing = true;
     await app.reloadHosts();
@@ -85,30 +90,33 @@
 
 <aside class="sidebar glass" class:collapsed={app.collapsed}>
   <div class="head" data-tauri-drag-region>
-    {#if !app.collapsed}<span class="brand" data-tauri-drag-region>sshy</span>{/if}
+    {#if !app.collapsed}
+      <img class="logo" src="/icon.svg" alt="" data-tauri-drag-region />
+      <span class="brand" data-tauri-drag-region>sshy</span>
+    {/if}
     <button class="icon-btn" onclick={() => app.toggleSidebar()} title="Toggle sidebar">
       <Icon name="sidebar" />
     </button>
   </div>
 
   {#if !app.collapsed}
-    <label class="search">
+    <label class="filter">
       <Icon name="search" size={14} />
       <input placeholder="Filter hosts" bind:value={filter} spellcheck="false" />
     </label>
   {/if}
 
   <div class="list">
-    {#if !app.collapsed}<div class="section">Local</div>{/if}
+    {#if !app.collapsed}<h3>Local</h3>{/if}
     {@render hostItem(LOCAL, "Local terminal", "", true)}
 
     {#if !app.collapsed}
-      <div class="section">
+      <h3>
         <span>SSH hosts</span>
-        <button class="icon-btn small" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
+        <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
           <Icon name="refresh" size={13} />
         </button>
-      </div>
+      </h3>
     {:else}
       <div class="divider"></div>
     {/if}
@@ -119,6 +127,12 @@
       <p class="empty">No <code>Host</code> entries found in <code>~/.ssh/config</code>.</p>
     {/if}
   </div>
+
+  <div class="foot">
+    <button class="icon-btn sm" onclick={() => app.cycleTheme()} title={themeLabel}>
+      <Icon name={themeIcon} size={15} />
+    </button>
+  </div>
 </aside>
 
 <style>
@@ -127,50 +141,56 @@
     flex-direction: column;
     min-height: 0;
     overflow: hidden;
-    padding: 10px 8px;
   }
   .head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    height: 32px;
-    padding: 0 4px 0 10px;
-    margin-bottom: 6px;
+    gap: 8px;
+    padding: 12px 10px 8px 14px;
   }
   :global([data-platform="macos"]) .head {
-    margin-top: 26px; /* room for the traffic lights */
+    padding-top: 36px; /* room for the traffic lights */
   }
   .collapsed .head {
     justify-content: center;
-    padding: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .logo {
+    width: 24px;
+    height: 24px;
   }
   .brand {
+    flex: 1;
     font-weight: 700;
-    letter-spacing: 0.02em;
-    font-size: 15px;
-    background: linear-gradient(90deg, #fff, #b9c8ff);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    font-size: 16px;
+    letter-spacing: -0.01em;
   }
-  .search {
+  .filter {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin: 0 4px 8px;
-    padding: 0 10px;
+    gap: 8px;
+    margin: 4px 10px 8px;
+    padding: 0 8px 0 10px;
+    height: 34px;
     border-radius: 11px;
-    background: rgba(0, 0, 0, 0.22);
-    box-shadow: inset 0 0 0 1px var(--glass-line);
-    color: var(--faint);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    color: var(--text-3);
   }
-  .search input {
+  .filter:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .filter input {
     flex: 1;
     min-width: 0;
     border: 0;
-    background: none;
+    outline: 0;
+    padding: 0;
+    background: transparent;
     box-shadow: none;
-    padding: 7px 0;
+    font-size: 13px;
   }
   .list {
     flex: 1;
@@ -179,26 +199,25 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    padding: 0 6px 8px;
   }
-  .section {
+  h3 {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 10px 4px;
+    height: 24px;
+    margin: 12px 4px 4px 10px;
+    color: var(--text-3);
     font-size: 11px;
     font-weight: 600;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--faint);
   }
   .divider {
+    width: 36px;
     height: 1px;
-    margin: 8px 10px;
-    background: var(--glass-line);
-  }
-  .icon-btn.small {
-    width: 22px;
-    height: 22px;
+    margin: 8px auto;
+    background: var(--line);
   }
   .spin :global(svg) {
     animation: spin 0.6s linear;
@@ -214,7 +233,7 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 6px 8px;
+    padding: 7px 8px 7px 10px;
     border-radius: 13px;
     text-align: left;
     transition: background 0.15s;
@@ -224,14 +243,11 @@
     padding: 6px 0;
   }
   .host:hover {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover);
   }
   .host.selected {
-    background: var(--glass-fill-strong);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.3),
-      inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-      0 4px 14px rgba(0, 0, 0, 0.2);
+    background: var(--glass-strong);
+    box-shadow: var(--shadow), var(--glass-shine);
   }
   .avatar {
     position: relative;
@@ -241,27 +257,25 @@
     width: 30px;
     height: 30px;
     border-radius: 10px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     color: white;
-    background: linear-gradient(145deg, hsl(var(--h) 75% 62%), hsl(calc(var(--h) + 40) 70% 48%));
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.45),
-      0 2px 8px hsl(var(--h) 70% 40% / 0.4);
+    background: linear-gradient(145deg, hsl(var(--h) 72% 60%), hsl(calc(var(--h) + 40) 68% 50%));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
   }
   .avatar.local {
-    background: linear-gradient(145deg, #4b5470, #2b3146);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.3),
-      0 2px 8px rgba(0, 0, 0, 0.3);
+    color: var(--text-2);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: none;
   }
   .live {
     position: absolute;
-    right: -2px;
-    bottom: -2px;
+    right: -3px;
+    bottom: -3px;
     width: 9px;
     height: 9px;
-    border: 2px solid #1b1f30;
+    border: 2px solid var(--popover);
     box-sizing: content-box;
   }
   .meta {
@@ -277,11 +291,12 @@
     text-overflow: ellipsis;
   }
   .name {
-    font-weight: 500;
+    font-weight: 560;
+    font-size: 13.5px;
   }
   .sub {
-    font-size: 11px;
-    color: var(--faint);
+    font-size: 12px;
+    color: var(--text-3);
   }
   .badges {
     display: flex;
@@ -290,36 +305,46 @@
   }
   .count {
     min-width: 18px;
-    height: 18px;
     padding: 0 5px;
     border-radius: 9px;
     font-size: 11px;
+    font-weight: 600;
     line-height: 18px;
     text-align: center;
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--muted);
+    background: var(--hover);
+    color: var(--text-2);
   }
   .tun {
     display: grid;
-    color: var(--faint);
+    color: var(--text-3);
   }
   .tun.ok {
-    color: var(--ok);
+    color: var(--green);
   }
   .tun.warn {
-    color: var(--warn);
+    color: var(--orange);
   }
   .tun.error {
-    color: var(--err);
+    color: var(--red);
   }
   .empty {
     margin: 6px 12px;
-    color: var(--faint);
+    color: var(--text-3);
     font-size: 12px;
     line-height: 1.5;
   }
   code {
-    font-family: var(--mono);
     font-size: 11px;
+  }
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 8px 8px 10px;
+    border-top: 1px solid var(--line);
+  }
+  .collapsed .foot {
+    justify-content: center;
+    padding: 8px 0;
   }
 </style>

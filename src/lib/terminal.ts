@@ -1,10 +1,11 @@
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, Channel, type PtyEvent, type PtyTarget } from "./api";
+import { isDark } from "./theme";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
 
@@ -19,32 +20,60 @@ const RECONNECT_DELAYS = [1, 2, 5, 10, 20, 30];
 const HISTORY_ROWS = 3000;
 const isMac = navigator.userAgent.includes("Mac");
 
-const THEME = {
+const LIGHT: ITheme = {
   background: "#00000000",
-  foreground: "#e6e9f2",
-  cursor: "#f5f7ff",
-  cursorAccent: "#0b0e18",
-  selectionBackground: "#7aa2ff55",
-  black: "#1c2030",
-  red: "#ff6b81",
-  green: "#7ee0a1",
-  yellow: "#ffd479",
-  blue: "#78a6ff",
-  magenta: "#c49bff",
-  cyan: "#6fe3e8",
-  white: "#d6dbea",
-  brightBlack: "#5b6278",
-  brightRed: "#ff8fa0",
-  brightGreen: "#a3f0bf",
-  brightYellow: "#ffe3a3",
-  brightBlue: "#a3c2ff",
-  brightMagenta: "#dcc2ff",
-  brightCyan: "#a0f0f3",
+  foreground: "#1d2330",
+  cursor: "#0a7aff",
+  cursorAccent: "#fbfcfe",
+  selectionBackground: "rgba(10, 122, 255, 0.22)",
+  black: "#1d2330",
+  red: "#c62f32",
+  green: "#1f8a4c",
+  yellow: "#a86a00",
+  blue: "#0a63d1",
+  magenta: "#8e44c9",
+  cyan: "#0f8790",
+  white: "#c8ccd4",
+  brightBlack: "#6b7280",
+  brightRed: "#e5383b",
+  brightGreen: "#25a35a",
+  brightYellow: "#c98a00",
+  brightBlue: "#2f86ff",
+  brightMagenta: "#a55ee0",
+  brightCyan: "#16a3ad",
+  brightWhite: "#f3f4f6",
+};
+
+const DARK: ITheme = {
+  background: "#00000000",
+  foreground: "#dfe3ec",
+  cursor: "#5aa2ff",
+  cursorAccent: "#11141b",
+  selectionBackground: "rgba(90, 162, 255, 0.3)",
+  black: "#1b1f29",
+  red: "#f0686a",
+  green: "#4cc583",
+  yellow: "#e5b45a",
+  blue: "#5aa2ff",
+  magenta: "#c08cf5",
+  cyan: "#4ec6cf",
+  white: "#c9ceda",
+  brightBlack: "#6b7385",
+  brightRed: "#ff8587",
+  brightGreen: "#6fd99c",
+  brightYellow: "#f2c874",
+  brightBlue: "#7db6ff",
+  brightMagenta: "#d2a8ff",
+  brightCyan: "#72d8e0",
   brightWhite: "#ffffff",
 };
 
+export const terminalTheme = (): ITheme => (isDark() ? DARK : LIGHT);
+
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const warn = (s: string) => `\x1b[33m${s}\x1b[0m`;
+
+const RESTORED_MARK = "restored from previous session";
 
 export function historyKey(id: string) {
   return `history/${id}.txt`;
@@ -83,7 +112,7 @@ export class TermSession {
       cursorStyle: "bar",
       scrollback: 10000,
       macOptionIsMeta: true,
-      theme: THEME,
+      theme: terminalTheme(),
     });
     this.term.loadAddon(this.fit);
     this.term.loadAddon(this.serializer);
@@ -128,9 +157,18 @@ export class TermSession {
     this.term.focus();
   }
 
+  refreshTheme() {
+    this.term.options.theme = terminalTheme();
+  }
+
   restoreHistory(text: string) {
     this.term.write(text);
-    this.term.write("\r\n" + dim("──────── restored from previous session ────────") + "\r\n");
+    // Don't stack dividers across restarts when nothing happened in between
+    // (only the divider and a fresh prompt or two since the last restore).
+    const tail = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trimEnd().split(/\r?\n/).slice(-3);
+    if (!tail.some((l) => l.includes(RESTORED_MARK))) {
+      this.term.write("\r\n" + dim(`──────── ${RESTORED_MARK} ────────`) + "\r\n");
+    }
   }
 
   serialize(): string {

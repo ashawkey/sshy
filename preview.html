@@ -3,6 +3,7 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 const q = new URLSearchParams(location.search);
 mockWindows("main");
+try { q.get("theme") ? localStorage.setItem("sshy.theme", q.get("theme")) : localStorage.removeItem("sshy.theme"); } catch {}
 const now = Date.now();
 const defs = [
  {id:"a",name:"jupyter",host:"gpu-node-01",kind:"local",listenPort:8888,targetPort:8888,targetHost:"",bind:"",enabled:true},

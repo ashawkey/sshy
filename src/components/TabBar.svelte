@@ -68,9 +68,9 @@
   .bar {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     height: 44px;
-    padding: 0 4px;
+    padding: 0 2px;
     min-width: 0;
   }
   .strip {
@@ -94,33 +94,30 @@
     flex: 0 1 200px;
     min-width: 96px;
     height: 32px;
-    padding: 0 6px 0 12px;
-    border-radius: 12px;
-    color: var(--muted);
+    padding: 0 5px 0 12px;
+    border-radius: 11px;
+    color: var(--text-2);
     cursor: pointer;
     transition:
       background 0.15s,
       color 0.15s;
   }
   .tab:hover {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--hover);
     color: var(--text);
   }
   .tab.active {
     color: var(--text);
-    background: var(--glass-fill-strong);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.35),
-      inset 0 0 0 1px rgba(255, 255, 255, 0.12),
-      0 6px 18px rgba(0, 0, 0, 0.25);
+    font-weight: 560;
+    background: var(--glass-strong);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--shadow), var(--glass-shine);
   }
   .pinned {
     flex: none;
     min-width: 0;
     padding: 0 12px;
-    font-weight: 500;
+    font-weight: 560;
   }
   .title {
     flex: 1;
@@ -132,11 +129,11 @@
   .close {
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
-    border-radius: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
     opacity: 0;
-    color: var(--muted);
+    color: var(--text-3);
     transition: opacity 0.1s;
   }
   .tab:hover .close,
@@ -144,23 +141,23 @@
     opacity: 1;
   }
   .close:hover {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--hover);
     color: var(--text);
   }
   .pill {
-    min-width: 18px;
-    height: 18px;
+    min-width: 16px;
     padding: 0 5px;
-    border-radius: 9px;
+    border-radius: 8px;
     font-size: 11px;
-    line-height: 18px;
+    font-weight: 600;
+    line-height: 16px;
     text-align: center;
-    color: #0a2a1a;
-    background: var(--ok);
+    color: var(--green);
+    background: color-mix(in srgb, var(--green) 16%, transparent);
   }
   .pill.warn {
-    background: var(--warn);
-    color: #2a1d00;
+    color: var(--orange);
+    background: color-mix(in srgb, var(--orange) 16%, transparent);
   }
   .add {
     flex: none;
@@ -175,7 +172,7 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
-    color: var(--faint);
+    color: var(--text-3);
     font-size: 12px;
   }
 </style>

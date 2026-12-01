@@ -68,7 +68,7 @@
 
 <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && (app.editing = null)}>
   <form
-    class="dialog glass"
+    class="dialog"
     onsubmit={(e) => {
       e.preventDefault();
       void save();
@@ -187,46 +187,53 @@
     display: flex;
     justify-content: center;
     align-items: flex-start;
-    padding: max(24px, 9vh) 24px 24px;
-    background: rgba(4, 6, 14, 0.45);
-    animation: fade 0.15s ease-out;
+    padding: max(24px, 9vh) 16px 16px;
+    background: rgba(10, 14, 24, 0.28);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
+    animation: fade 0.15s;
   }
   .dialog {
-    --radius: 24px;
     width: min(620px, 100%);
     max-height: 100%;
     overflow-y: auto;
-    padding: 22px 24px 18px;
-    background: linear-gradient(180deg, rgba(40, 46, 70, 0.78), rgba(22, 26, 42, 0.82));
-    animation: pop 0.18s cubic-bezier(0.3, 1.3, 0.5, 1);
+    padding: 18px 20px 16px;
+    border-radius: 24px;
+    background: var(--glass-strong);
+    box-shadow: var(--shadow-lg), var(--glass-shine);
+    animation: pop 0.18s ease-out;
   }
   h2 {
     margin: 0 0 14px;
     font-size: 17px;
+    letter-spacing: -0.01em;
   }
   .seg {
     display: flex;
     gap: 2px;
-    padding: 3px;
+    padding: 2px;
     margin-bottom: 16px;
-    border-radius: 12px;
-    background: rgba(0, 0, 0, 0.28);
-    box-shadow: inset 0 0 0 1px var(--glass-line);
+    border-radius: 11px;
+    background: var(--hover);
   }
   .seg button {
     flex: 1;
     height: 28px;
     border-radius: 9px;
-    color: var(--muted);
-    font-size: 12px;
-    transition: all 0.15s;
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 550;
+    transition:
+      background 0.15s,
+      color 0.15s;
+  }
+  .seg button:hover:not(.on) {
+    color: var(--text);
   }
   .seg button.on {
-    color: var(--text);
-    background: var(--glass-fill-strong);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.35),
-      0 2px 8px rgba(0, 0, 0, 0.3);
+    color: var(--accent);
+    background: var(--popover);
+    box-shadow: var(--shadow);
   }
   .grid {
     display: grid;
@@ -240,8 +247,12 @@
     min-width: 0;
   }
   label > span {
-    font-size: 11.5px;
-    color: var(--muted);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  input:not([type="checkbox"]) {
+    height: 36px;
   }
   .wide {
     grid-column: 1 / -1;
@@ -251,13 +262,12 @@
     font-size: 12px;
   }
   small {
-    color: var(--faint);
+    color: var(--text-3);
     line-height: 1.5;
   }
   code {
-    font-family: var(--mono);
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--text-2);
   }
   .preview {
     display: flex;
@@ -265,25 +275,27 @@
     align-items: baseline;
     margin-top: 16px;
     padding: 10px 12px;
-    border-radius: 10px;
-    background: rgba(0, 0, 0, 0.3);
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    border: 1px solid var(--line);
   }
   .preview span {
     flex: none;
-    font-size: 11px;
+    font-size: 10.5px;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: var(--faint);
+    color: var(--text-3);
   }
   .preview code {
-    color: #d9e2ff;
+    color: var(--text);
     word-break: break-all;
     user-select: text;
     -webkit-user-select: text;
   }
   .preview code.bad,
   .error {
-    color: var(--err);
+    color: var(--red);
   }
   .error {
     margin: 10px 0 0;
@@ -300,7 +312,10 @@
     flex-direction: row;
     align-items: center;
     gap: 8px;
-    color: var(--muted);
+    color: var(--text-2);
+  }
+  .check input {
+    accent-color: var(--accent);
   }
   .buttons {
     display: flex;
@@ -314,7 +329,7 @@
   @keyframes pop {
     from {
       opacity: 0;
-      transform: scale(0.96) translateY(6px);
+      transform: scale(0.97);
     }
   }
 </style>

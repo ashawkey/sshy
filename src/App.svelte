@@ -38,14 +38,12 @@
   });
 </script>
 
-<div class="backdrop"></div>
-
 <div class="app" class:collapsed={app.collapsed}>
   <Sidebar />
 
   <main>
     <TabBar />
-    <div class="content glass dark">
+    <div class="content glass" class:terminal={app.active !== TUNNELS_TAB}>
       {#each app.tabs as t (t.id)}
         <div
           class="slot"
@@ -66,7 +64,7 @@
 
 <style>
   .app {
-    --sidebar-w: 264px;
+    --sidebar-w: 272px;
     display: grid;
     grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
     gap: 10px;
@@ -75,7 +73,7 @@
     transition: grid-template-columns 0.25s cubic-bezier(0.3, 1, 0.4, 1);
   }
   .app.collapsed {
-    --sidebar-w: 62px;
+    --sidebar-w: 58px;
   }
   :global([data-platform="macos"]) .app.collapsed {
     --sidebar-w: 78px;
@@ -89,8 +87,13 @@
   .content {
     flex: 1;
     min-height: 0;
-    margin-top: 6px;
+    margin-top: 4px;
     overflow: hidden;
+    transition: background 0.2s;
+  }
+  /* Terminals sit on a solid, theme-matched surface for crisp text. */
+  .content.terminal {
+    background: var(--term-bg);
   }
   .slot {
     position: absolute;

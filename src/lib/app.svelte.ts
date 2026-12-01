@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type HostEntry, type TunnelDef, type TunnelStatus, type PtyTarget } from "./api";
 import { TermSession, historyKey, type ConnState } from "./terminal";
+import { applyTheme, loadTheme, nextTheme, watchTheme, type ThemeChoice } from "./theme";
 
 export const LOCAL = "@local";
 export const TUNNELS_TAB = "@tunnels";
@@ -63,6 +64,7 @@ class AppState {
   /** Tunnel being edited in the modal (null = closed). */
   editing = $state<TunnelDef | null>(null);
   ready = $state(false);
+  theme = $state<ThemeChoice>(loadTheme());
 
   /** Non-reactive: xterm instances keyed by tab id. */
   sessions = new Map<string, TermSession>();
@@ -103,6 +105,10 @@ class AppState {
     });
 
     await this.restoreLayout();
+
+    watchTheme(() => {
+      for (const s of this.sessions.values()) s.refreshTheme();
+    });
 
     void getCurrentWindow().onCloseRequested(async () => {
       await this.saveAll();
@@ -188,6 +194,11 @@ class AppState {
     this.selected = host;
     if (!this.tabs.some((t) => t.host === host)) this.newTab(host);
     this.persistLayout();
+  }
+
+  cycleTheme() {
+    this.theme = nextTheme(this.theme);
+    applyTheme(this.theme);
   }
 
   toggleSidebar() {

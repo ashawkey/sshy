@@ -8,6 +8,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize",
     "core:window:allow-destroy",
+    "core:window:allow-set-theme",
     "opener:default",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"
