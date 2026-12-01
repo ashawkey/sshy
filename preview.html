@@ -12,18 +12,18 @@ const defs = [
  {id:"e",name:"cluster api",host:"lab-login",kind:"custom",command:"ssh -f -N -L 6443:10.0.0.5:6443 {host}",listenPort:6443,enabled:true},
 ];
 const st = {a:{state:"running",since:now-3_720_000},b:{state:"running",since:now-95_000},c:{state:"retrying",retryAt:now+8000,message:"ssh: connect to host bastion port 22: Network is unreachable"},d:{state:"stopped"},e:{state:"connecting"}};
-const hosts = [["gpu-node-01","10.20.1.11","kiui"],["gpu-node-02","10.20.1.12","kiui"],["bastion","bastion.example.org","ops"],["lab-login","login.lab.internal","kiui"],["raspberry","192.168.1.40","pi"]].map(([name,hostname,user])=>({name,hostname,user,port:null,proxy_jump:null}));
+const hosts = [["gpu-node-01","10.20.1.11","dev"],["gpu-node-02","10.20.1.12","dev"],["bastion","bastion.example.org","ops"],["lab-login","login.lab.internal","dev"],["raspberry","192.168.1.40","pi"]].map(([name,hostname,user])=>({name,hostname,user,port:null,proxy_jump:null}));
 const E="\x1b[";
 const demo = [
- `${E}1;32mkiui@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ nvidia-smi --query-gpu=name,utilization.gpu,memory.used --format=csv\r\n`,
+ `${E}1;32mdev@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ nvidia-smi --query-gpu=name,utilization.gpu,memory.used --format=csv\r\n`,
  "name, utilization.gpu [%], memory.used [MiB]\r\nNVIDIA H100 80GB HBM3, 98 %, 71234 MiB\r\nNVIDIA H100 80GB HBM3, 97 %, 70988 MiB\r\n",
- `${E}1;32mkiui@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ ls\r\n`,
+ `${E}1;32mdev@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ ls\r\n`,
  `${E}1;34mconfigs${E}0m  ${E}1;34mdata${E}0m  ${E}1;34mlogs${E}0m  README.md  ${E}1;32mtrain.py${E}0m  ${E}1;32meval.py${E}0m  requirements.txt\r\n`,
- `${E}1;32mkiui@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ tail -n 3 logs/train.log\r\n`,
+ `${E}1;32mdev@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ tail -n 3 logs/train.log\r\n`,
  `[step 41200] loss=0.0821 lr=1.2e-4 ${E}33m12.4 it/s${E}0m\r\n[step 41300] loss=0.0817 lr=1.2e-4 ${E}33m12.5 it/s${E}0m\r\n[step 41400] loss=0.0809 lr=1.2e-4 ${E}33m12.4 it/s${E}0m\r\n`,
- `${E}1;32mkiui@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ `,
+ `${E}1;32mdev@gpu-node-01${E}0m:${E}1;34m~/projects/diffusion${E}0m$ `,
 ];
-const layout = {selected:"gpu-node-01",collapsed:q.get("collapsed")==="1",tabs:[{id:"t1",host:"gpu-node-01",title:"kiui@gpu-node-01: ~/projects/diffusion"},{id:"t2",host:"gpu-node-01",title:"htop"},{id:"t3",host:"bastion",title:"bastion"},{id:"t0",host:"@local",title:"local"}],activeByHost:{"gpu-node-01":q.get("view")==="tunnels"?"@tunnels":"t1"}};
+const layout = {selected:"gpu-node-01",collapsed:q.get("collapsed")==="1",tabs:[{id:"t1",host:"gpu-node-01",title:"dev@gpu-node-01: ~/projects/diffusion"},{id:"t2",host:"gpu-node-01",title:"htop"},{id:"t3",host:"bastion",title:"bastion"},{id:"t0",host:"@local",title:"local"}],activeByHost:{"gpu-node-01":q.get("view")==="tunnels"?"@tunnels":"t1"}};
 mockIPC((cmd, args) => {
   switch (cmd) {
     case "platform": return q.get("platform") || "linux";

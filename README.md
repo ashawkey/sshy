@@ -2,6 +2,10 @@
 
 A deliberately tiny SSH terminal + tunnel manager (Tauri 2 + Svelte 5 + xterm.js).
 
+**[Website](https://ashawkey.github.io/sshy/) · [Download](https://github.com/ashawkey/sshy/releases/latest)** — Windows (portable `.zip` or installer), macOS (universal `.dmg`), Linux (`.AppImage` / `.deb`).
+
+![sshy](site/assets/tunnels.webp)
+
 - Sidebar lists hosts from `~/.ssh/config` (with `Include`) plus a local terminal; collapsible.
 - Each host has its own browser-style terminal tabs, plus a pinned **Tunnels** tab.
 - Tunnels: local forward (`-L`), SOCKS (`-D`), remote forward (`-R`) or any custom command
@@ -28,6 +32,12 @@ npm run tauri build     # build a bundle for the current OS
 
 `preview.html` renders the UI in a normal browser with mocked backend (`npx vite`, then open
 `/preview.html?view=tunnels`), handy for styling work.
+
+## Releasing
+
+Push a tag like `v0.2.0` (keep `version` in `src-tauri/tauri.conf.json` in sync). The `Release` workflow builds
+all three platforms and attaches them to a GitHub release with stable file names; the `Pages` workflow publishes
+`site/` to GitHub Pages on every change.
 
 ## Shortcuts
 
