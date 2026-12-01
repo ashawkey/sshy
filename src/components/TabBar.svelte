@@ -18,9 +18,9 @@
     class:active={app.active === TUNNELS_TAB}
     onclick={() => app.activate(TUNNELS_TAB)}
     title="Tunnels & port forwarding"
+    aria-label="Tunnels & port forwarding"
   >
-    <Icon name="tunnel" size={15} />
-    <span>Tunnels</span>
+    <Icon name="tunnel" size={16} />
     {#if running || troubled}
       <span class="pill" class:warn={troubled}>{running}</span>
     {/if}
@@ -37,10 +37,10 @@
         onclick={() => app.activate(t.id)}
         onkeydown={(e) => e.key === "Enter" && app.activate(t.id)}
         onauxclick={(e) => e.button === 1 && app.closeTab(t.id)}
-        title={t.title}
+        title={[t.proc, t.cwd, t.title].filter(Boolean).join(" — ")}
       >
-        <span class="dot {t.state}"></span>
-        <span class="title">{t.title}</span>
+        <span class="dot {app.hostConn[t.host]?.state === 'failed' && t.state === 'reconnecting' ? 'error' : t.state}"></span>
+        <span class="title">{app.tabLabel(t)}</span>
         <button
           class="close"
           onclick={(e) => {
@@ -116,7 +116,8 @@
   .pinned {
     flex: none;
     min-width: 0;
-    padding: 0 12px;
+    gap: 5px;
+    padding: 0 9px;
     font-weight: 560;
   }
   .title {

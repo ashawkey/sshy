@@ -1,18 +1,141 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { app, LOCAL } from "../lib/app.svelte";
   import type { HostEntry } from "../lib/api";
+  import { moveWithinGroup, sortByOrder } from "../lib/order";
   import Icon from "./Icon.svelte";
 
   let filter = $state("");
   let refreshing = $state(false);
 
-  const filtered = $derived.by(() => {
+  type GroupKey = "connected" | "hosts";
+
+  /** All hosts in the user's saved order (unlisted ones in config order). */
+  const sorted = $derived(sortByOrder(app.allHosts, app.hostOrder, (h) => h.name));
+  /** Hosts with an open terminal tab form the "Connected" group. */
+  const open = $derived(new Set(app.tabs.map((t) => t.host)));
+  const groups = $derived.by(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return app.allHosts;
-    return app.allHosts.filter(
-      (h) => h.name.toLowerCase().includes(q) || (h.hostname ?? "").toLowerCase().includes(q),
-    );
+    const vis = q
+      ? sorted.filter((h) => h.name.toLowerCase().includes(q) || (h.hostname ?? "").toLowerCase().includes(q))
+      : sorted;
+    return {
+      connected: vis.filter((h) => open.has(h.name)),
+      hosts: vis.filter((h) => !open.has(h.name)),
+    } satisfies Record<GroupKey, HostEntry[]>;
   });
+
+  // ---------------------------------------------------------- reordering
+  // Pointer-based (not HTML5 drag & drop, which the desktop webviews handle
+  // inconsistently). Rows are rearranged within their group, not while the
+  // list is filtered.
+  const DRAG_THRESHOLD = 4;
+  let drag = $state<{ group: GroupKey; from: number; gap: number } | null>(null);
+  let press: { group: GroupKey; from: number; x: number; y: number; gap: number; active: boolean; cancelled: boolean } | null =
+    null;
+  let swallowClick = false;
+  const sections: Partial<Record<GroupKey, HTMLElement>> = {};
+
+  const movable = (g: GroupKey) => !app.collapsed && !filter.trim() && groups[g].length > 1;
+
+  function move(g: GroupKey, from: number, to: number) {
+    if (from === to) return;
+    const names = groups[g].map((h) => h.name);
+    app.setHostOrder(moveWithinGroup(sorted.map((h) => h.name), names, from, to));
+  }
+
+  function onPointerDown(e: PointerEvent, g: GroupKey, i: number) {
+    if (e.pointerType !== "mouse" || e.button !== 0 || !movable(g)) return;
+    press = { group: g, from: i, x: e.clientX, y: e.clientY, gap: i, active: false, cancelled: false };
+  }
+
+  function onPointerMove(e: PointerEvent, g: GroupKey) {
+    const p = press;
+    if (!p || p.cancelled || p.group !== g) return;
+    if (!(e.buttons & 1)) {
+      press = null; // released outside before the drag started
+      return;
+    }
+    if (!p.active) {
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return;
+      p.active = true;
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+      } catch {
+        /* capture is best effort */
+      }
+    }
+    const rows = [...(sections[g]?.querySelectorAll(".row") ?? [])];
+    let gap = rows.length;
+    for (const [i, row] of rows.entries()) {
+      const r = row.getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) {
+        gap = i;
+        break;
+      }
+    }
+    p.gap = gap;
+    if (drag?.gap !== gap) drag = { group: g, from: p.from, gap };
+  }
+
+  function onPointerUp() {
+    const p = press;
+    press = null;
+    drag = null;
+    if (!p?.active) return;
+    swallowClick = true;
+    // A release that produces no click must not swallow a later one.
+    setTimeout(() => (swallowClick = false), 0);
+    if (!p.cancelled) move(p.group, p.from, p.gap > p.from ? p.gap - 1 : p.gap);
+  }
+
+  function onPointerCancel() {
+    press = null;
+    drag = null;
+  }
+
+  function onClickCapture(e: MouseEvent) {
+    if (!swallowClick) return;
+    swallowClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  // Escape cancels a drag in progress.
+  $effect(() => {
+    if (!drag) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !press) return;
+      e.preventDefault();
+      e.stopPropagation();
+      press.cancelled = true;
+      drag = null;
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
+
+  /** Keyboard reordering: Alt+↑ / Alt+↓ on a focused row. */
+  async function onRowKey(e: KeyboardEvent, g: GroupKey, i: number, name: string) {
+    if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const to = e.key === "ArrowUp" ? i - 1 : e.key === "ArrowDown" ? i + 1 : -1;
+    if (to < 0 || to >= groups[g].length || !movable(g)) return;
+    e.preventDefault();
+    move(g, i, to);
+    await tick();
+    sections[g]?.querySelector<HTMLElement>(`.row[data-name="${CSS.escape(name)}"] .host`)?.focus();
+  }
+
+  function dropClass(g: GroupKey, i: number) {
+    const count = groups[g].length;
+    // No marker where the drop would leave the row in place.
+    const marked = drag && drag.group === g && drag.gap !== drag.from && drag.gap !== drag.from + 1;
+    return [
+      drag && drag.group === g && drag.from === i ? "dragging" : "",
+      marked && drag!.gap === i ? "drop-before" : "",
+      marked && drag!.gap === count && i === count - 1 ? "drop-after" : "",
+    ].join(" ");
+  }
 
   /** FNV-1a so similar names (node-01 / node-02) get distinct colours. */
   function hue(s: string) {
@@ -43,6 +166,8 @@
   function liveState(host: string) {
     const tabs = app.tabs.filter((t) => t.host === host);
     if (!tabs.length) return null;
+    const conn = app.hostConn[host];
+    if (conn?.state === "failed") return "error";
     if (tabs.some((t) => t.state === "reconnecting")) return "reconnecting";
     if (tabs.some((t) => t.state === "connected")) return "connected";
     if (tabs.some((t) => t.state === "connecting")) return "connecting";
@@ -71,21 +196,59 @@
     onclick={() => app.selectHost(name)}
     title={sub ? `${label}\n${sub}` : label}
   >
-    <span class="avatar" class:local={isLocal} style="--h:{hue(name)}">
-      {#if isLocal}<Icon name="terminal" size={15} />{:else}{initials(label)}{/if}
-      {#if live}<span class="live dot {live}"></span>{/if}
-    </span>
-    {#if !app.collapsed}
+    {#if app.collapsed}
+      <!-- The rail has no names, so it keeps a compact identifier. -->
+      <span class="avatar" class:local={isLocal} style="--h:{hue(name)}">
+        {#if isLocal}<Icon name="terminal" size={15} />{:else}{initials(label)}{/if}
+        {#if live}<span class="live dot {live}"></span>{/if}
+      </span>
+    {:else}
+      <span class="lead" title={live ?? "not connected"}>
+        <span class="dot {live ?? 'idle'}"></span>
+      </span>
       <span class="meta">
         <span class="name">{label}</span>
         {#if sub}<span class="sub">{sub}</span>{/if}
       </span>
       <span class="badges">
         {#if health}<span class="tun {health}" title="tunnels"><Icon name="tunnel" size={12} /></span>{/if}
-        {#if count}<span class="count">{count}</span>{/if}
+        {#if count}
+          <span
+            class="count"
+            class:warn={live === "reconnecting"}
+            class:error={live === "error"}
+            title={live === "error"
+              ? `Can't connect: ${app.hostConn[name]?.error ?? "connection failed"}`
+              : live === "reconnecting"
+                ? "Reconnecting…"
+                : `${count} terminal${count > 1 ? "s" : ""}`}>{count}</span
+          >
+        {/if}
       </span>
     {/if}
   </button>
+{/snippet}
+
+{#snippet section(g: GroupKey)}
+  <div class="group" role="list" bind:this={sections[g]}>
+    {#each groups[g] as h, i (h.name)}
+      <!-- Drag + Alt+↑/↓ handlers; the focusable control is the host button inside. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="row {dropClass(g, i)}"
+        data-name={h.name}
+        role="listitem"
+        onpointerdown={(e) => onPointerDown(e, g, i)}
+        onpointermove={(e) => onPointerMove(e, g)}
+        onpointerup={onPointerUp}
+        onpointercancel={onPointerCancel}
+        onclickcapture={onClickCapture}
+        onkeydown={(e) => onRowKey(e, g, i, h.name)}
+      >
+        {@render hostItem(h.name, h.name, subtitle(h), false)}
+      </div>
+    {/each}
+  </div>
 {/snippet}
 
 <aside class="sidebar glass" class:collapsed={app.collapsed}>
@@ -106,23 +269,26 @@
     </label>
   {/if}
 
-  <div class="list">
+  <div class="list" class:reordering={drag !== null}>
     {#if !app.collapsed}<h3>Local</h3>{/if}
     {@render hostItem(LOCAL, "Local terminal", "", true)}
 
+    {#if groups.connected.length}
+      {#if !app.collapsed}<h3>Connected</h3>{:else}<div class="divider"></div>{/if}
+      {@render section("connected")}
+    {/if}
+
     {#if !app.collapsed}
       <h3>
-        <span>SSH hosts</span>
+        <span>{groups.connected.length ? "Other hosts" : "SSH hosts"}</span>
         <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
           <Icon name="refresh" size={13} />
         </button>
       </h3>
-    {:else}
+    {:else if groups.hosts.length}
       <div class="divider"></div>
     {/if}
-    {#each filtered as h (h.name)}
-      {@render hostItem(h.name, h.name, subtitle(h), false)}
-    {/each}
+    {@render section("hosts")}
     {#if !app.allHosts.length && !app.collapsed}
       <p class="empty">No <code>Host</code> entries found in <code>~/.ssh/config</code>.</p>
     {/if}
@@ -148,13 +314,21 @@
     gap: 8px;
     padding: 12px 10px 8px 14px;
   }
-  :global([data-platform="macos"]) .head {
-    padding-top: 36px; /* room for the traffic lights */
-  }
   .collapsed .head {
     justify-content: center;
     padding-left: 0;
     padding-right: 0;
+  }
+  /* macOS: the traffic lights are placed inside this header row
+     (trafficLightPosition in tauri.conf.json: x 24..78, centred at y 32),
+     so keep the left of the row free for them. */
+  :global([data-platform="macos"]) .head {
+    padding-top: 7px;
+    padding-left: 82px;
+  }
+  /* Collapsed rail is too narrow to share the row: give them their own. */
+  :global([data-platform="macos"]) .collapsed .head {
+    padding: 44px 0 4px;
   }
   .logo {
     width: 24px;
@@ -227,6 +401,41 @@
       transform: rotate(360deg);
     }
   }
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .row {
+    position: relative;
+  }
+  .row.dragging {
+    opacity: 0.5;
+  }
+  .row.drop-before::before,
+  .row.drop-after::after {
+    content: "";
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+  .row.drop-before::before {
+    top: -2px;
+  }
+  .row.drop-after::after {
+    bottom: -2px;
+  }
+  .list.reordering {
+    cursor: grabbing;
+    user-select: none;
+  }
+  .list.reordering .host {
+    cursor: grabbing;
+  }
   .host {
     position: relative;
     display: flex;
@@ -248,6 +457,17 @@
   .host.selected {
     background: var(--glass-strong);
     box-shadow: var(--shadow), var(--glass-shine);
+  }
+  .lead {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 10px;
+  }
+  .dot.idle {
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px var(--text-3);
+    opacity: 0.6;
   }
   .avatar {
     position: relative;
@@ -313,6 +533,14 @@
     text-align: center;
     background: var(--hover);
     color: var(--text-2);
+  }
+  .count.warn {
+    background: color-mix(in srgb, var(--orange) 18%, transparent);
+    color: var(--orange);
+  }
+  .count.error {
+    background: var(--red);
+    color: #fff;
   }
   .tun {
     display: grid;

@@ -11,7 +11,10 @@ A deliberately tiny SSH terminal + tunnel manager (Tauri 2 + Svelte 5 + xterm.js
 - Tunnels: local forward (`-L`), SOCKS (`-D`), remote forward (`-R`) or any custom command
   (`{host}` substituted). They are supervised: restarted with backoff on exit, force-restarted after
   system sleep/wake, and the enabled ones start with the app.
-- Terminals auto-reconnect when ssh drops (exit code 255), layout + scrollback are restored on restart.
+- Hosts are grouped into local / connected / other, and can be reordered by drag and drop.
+- Tabs are titled like VS Code: the running command (or the prompt's directory when idle).
+- Dropped ssh connections reconnect per host with backoff, showing ssh's error and a countdown;
+  after 6 retries sshy stops and waits for you. Layout + scrollback are restored on restart.
 
 All connections go through the system `ssh` binary, so your ssh config, agent, keys, ProxyJump etc. just work.
 
@@ -51,6 +54,10 @@ macOS uses `Cmd`, Linux/Windows use `Ctrl+Shift` (so `Ctrl+W/T` still reach the 
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
 | Jump to tab (1 = Tunnels, 9 = last) | `Mod+1..9` |
 | Copy / paste (Linux, Windows) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| Start / end of line, delete to line start (macOS) | `⌘←` / `⌘→`, `⌘⌫` |
+| Previous / next word (macOS) | `⌥←` / `⌥→` |
+| New line without submitting (e.g. Claude Code) | `Shift+Enter` |
+| Reorder hosts in the sidebar | drag, or `Alt+↑` / `Alt+↓` |
 
 ## Data
 

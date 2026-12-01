@@ -350,3 +350,9 @@ textarea::placeholder {
 .xterm-host .xterm {
   height: 100%;
 }
+.xterm .xterm-scrollable-element > .scrollbar > .slider {
+  border-radius: 6px;
+}
+.xterm .xterm-scrollable-element > .shadow.top {
+  box-shadow: none;
+}

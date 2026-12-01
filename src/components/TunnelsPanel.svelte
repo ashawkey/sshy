@@ -133,12 +133,7 @@
       <h2>Tunnels &amp; port forwarding</h2>
       <p>Kept alive in the background, restarted on failure and after the system wakes up.</p>
     </div>
-    <div class="adds">
-      <button class="btn primary" onclick={() => newTunnel("local")}><Icon name="plus" size={14} />Forward port</button>
-      <button class="btn" onclick={() => newTunnel("dynamic")}><Icon name="socks" size={14} />SOCKS proxy</button>
-      <button class="btn" onclick={() => newTunnel("remote")}><Icon name="arrowUp" size={14} />Remote</button>
-      <button class="btn" onclick={() => newTunnel("custom")}><Icon name="command" size={14} />Command</button>
-    </div>
+    <button class="btn primary" onclick={() => newTunnel("local")}><Icon name="plus" size={14} />New tunnel</button>
   </header>
 
   {#if !app.tunnels.length}
@@ -250,11 +245,6 @@
   header p {
     margin: 0;
     color: var(--text-2);
-  }
-  .adds {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
   }
   .empty {
     display: flex;

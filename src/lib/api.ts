@@ -35,7 +35,10 @@ export interface TunnelStatus {
   restarts: number;
 }
 
-export type PtyEvent = { type: "data"; data: string } | { type: "exit"; code: number };
+export type PtyEvent =
+  | { type: "data"; data: string }
+  | { type: "exit"; code: number }
+  | { type: "foreground"; busy: boolean; name: string | null };
 export type PtyTarget = { kind: "local" } | { kind: "ssh"; host: string };
 
 export const api = {
@@ -46,8 +49,10 @@ export const api = {
   ptySpawn: (id: string, target: PtyTarget, cols: number, rows: number, onEvent: Channel<PtyEvent>) =>
     invoke<void>("pty_spawn", { id, target, cols, rows, onEvent }),
   ptyWrite: (id: string, data: string) => invoke<void>("pty_write", { id, data }),
+  ptyWriteBinary: (id: string, data: number[]) => invoke<void>("pty_write_binary", { id, data }),
   ptyResize: (id: string, cols: number, rows: number) => invoke<void>("pty_resize", { id, cols, rows }),
   ptyKill: (id: string) => invoke<void>("pty_kill", { id }),
+  ptyKillAll: () => invoke<void>("pty_kill_all"),
 
   tunnelsGet: () => invoke<{ defs: TunnelDef[]; statuses: TunnelStatus[] }>("tunnels_get"),
   tunnelUpsert: (def: TunnelDef) => invoke<TunnelDef>("tunnel_upsert", { def }),

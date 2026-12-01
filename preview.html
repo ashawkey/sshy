@@ -30,10 +30,23 @@ mockIPC((cmd, args) => {
     case "platform": return q.get("platform") || "linux";
     case "list_hosts": return hosts;
     case "tunnels_get": return {defs, statuses: defs.map(d=>({id:d.id,message:null,pid:1,since:null,retryAt:null,restarts:0,...st[d.id]}))};
-    case "store_read": return args.name==="session.json" ? JSON.stringify(layout) : null;
+    case "store_read": return args.name==="session.json" ? JSON.stringify(layout) : (q.get("history") && args.name==="history/t1.txt" ? "old line 1\r\nold line 2\r\n$ " : null);
     case "tunnel_preview": return "ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -N -L 8888:localhost:8888 gpu-node-01";
+    case "pty_write": {
+      (window.__writes ||= []).push(args.data);
+      if (q.get("echo")) window.__chs[args.id.split("-")[0]]?.onmessage({ type: "data", data: args.data.replace(/\r/g, "\r\n") });
+      return null;
+    }
+    case "store_write": (window.__store ||= {})[args.name] = args.content; return null;
     case "pty_spawn": {
-      const ch = args.onEvent;
+      const ch = args.onEvent; (window.__chs ||= {})[args.id.split("-")[0]] = ch;
+      const failN = q.get("failn") ? Number(q.get("failn")) : Infinity;
+      if (q.get("fail") && args.target.host === q.get("fail") && (window.__spawns?.length ?? 0) < failN) {
+        (window.__spawns ||= []).push({ id: args.id, t: Date.now() });
+        setTimeout(() => ch.onmessage({ type: "data", data: `ssh: connect to host ${args.target.host} port 22: Connection timed out\r\n` }), 30);
+        setTimeout(() => ch.onmessage({ type: "exit", code: 255 }), 60);
+        return null;
+      }
       const lines = args.id.startsWith("t1") ? demo : [`${E}1;32m${args.target.host||"me"}${E}0m$ `];
       lines.forEach((l,i)=>setTimeout(()=>ch.onmessage({type:"data",data:l}), 50+i*20));
       return null;
@@ -42,7 +55,92 @@ mockIPC((cmd, args) => {
   }
 });
 const { app } = await import("/src/lib/app.svelte.ts");
+window.__app = app;
 await import("/src/main.ts");
+if (q.get("platform") === "macos") {
+  // Mock traffic lights where trafficLightPosition {x:24, y:32} puts them:
+  // 14px button frames, 20px apart, vertically centred on y=32.
+  ["#ff5f57", "#febc2e", "#28c840"].forEach((c, i) => {
+    const d = document.createElement("div");
+    d.style.cssText = `position:fixed;z-index:999;left:${24 + i * 20 + 1}px;top:${32 - 6}px;width:12px;height:12px;border-radius:50%;background:${c};box-shadow:inset 0 0 0 .5px rgba(0,0,0,.25)`;
+    document.body.appendChild(d);
+  });
+}
+if (q.get("test") === "input") setTimeout(async () => {
+  const ta = document.querySelector('.slot[style*="block"] .xterm-helper-textarea');
+  window.__writes = [];
+  ta.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", keyCode: 37, bubbles: true, cancelable: true }));
+  const out = document.createElement("pre"); out.id = "inputtest"; out.textContent = JSON.stringify({ writes: window.__writes });
+  document.body.appendChild(out);
+}, 2500);
+if (q.get("test") === "keys") setTimeout(async () => {
+  const ta = () => document.querySelector('.slot[style*="block"] .xterm-helper-textarea');
+  const codes = { ArrowLeft: 37, ArrowRight: 39, Backspace: 8 };
+  const press = (key, mods = {}) => ta().dispatchEvent(new KeyboardEvent("keydown", { key, keyCode: codes[key], bubbles: true, cancelable: true, ...mods }));
+  const take = () => { const w = window.__writes || []; window.__writes = []; return w.join(""); };
+  const res = {};
+  take();
+  press("ArrowLeft", { metaKey: true }); res.shell_cmdLeft = take();
+  press("ArrowRight", { metaKey: true }); res.shell_cmdRight = take();
+  press("Backspace", { metaKey: true }); res.shell_cmdBackspace = take();
+  press("ArrowLeft"); res.shell_plainLeft = take();
+  window.__chs["t1"].onmessage({ type: "data", data: "\x1b[?1049h\x1b[?1h" }); // like vim: alt screen + app cursor
+  await new Promise((r) => setTimeout(r, 100));
+  press("ArrowLeft", { metaKey: true }); res.vim_cmdLeft = take();
+  press("ArrowRight", { metaKey: true }); res.vim_cmdRight = take();
+  const out = document.createElement("pre"); out.id = "keytest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
+if (q.get("test") === "drag") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const groupsEl = () => [...document.querySelectorAll(".group")];
+  const names = (g) => [...g.querySelectorAll(".row")].map((r) => r.dataset.name);
+  const before = groupsEl().map(names);
+  const hostsGroup = groupsEl()[1];
+  const src = hostsGroup.querySelector('.row[data-name="raspberry"]');
+  const dst = hostsGroup.querySelector('.row[data-name="gpu-node-02"]').getBoundingClientRect();
+  const s = src.getBoundingClientRect();
+  const ev = (type, x, y, buttons) => src.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "mouse", pointerId: 1, button: 0, buttons, clientX: x, clientY: y }));
+  ev("pointerdown", s.x + 40, s.y + s.height / 2, 1);
+  for (let k = 1; k <= 6; k++) { ev("pointermove", s.x + 40, s.y + s.height / 2 - ((s.y - dst.y) * k) / 6 - 2, 1); await sleep(16); }
+  const marker = !!document.querySelector(".row.drop-before"), dragging = !!document.querySelector(".row.dragging");
+  if (q.get("hold")) return;
+  ev("pointerup", s.x + 40, dst.y + 2, 0);
+  await sleep(500); // layout write is debounced 300ms
+  const after = groupsEl().map(names);
+  const saved = JSON.parse(window.__store?.["session.json"] || "{}").hostOrder;
+  const out = document.createElement("pre"); out.id = "dragtest";
+  out.textContent = JSON.stringify({ before, marker, dragging, after, saved });
+  document.body.appendChild(out);
+}, 1500);
+if (q.get("exit")) setTimeout(() => window.__chs["t1"].onmessage({ type: "exit", code: Number(q.get("exit")) }), 1200);
+if (q.get("test") === "title") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const tab = () => window.__app.tabs.find((t) => t.id === "t1");
+  const label = () => document.querySelector('.tab.active .title')?.textContent;
+  const s1 = window.__app.sessions.get("t1");
+  const res = { before: label() };
+  s1.term.paste("python train.py --lr 1e-4");
+  await sleep(100);
+  document.querySelector('.slot[style*="block"] .xterm-helper-textarea').dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+  await sleep(100); res.right_after_enter = label();
+  window.__chs["t1"].onmessage({ type: "data", data: "Epoch 1/10 loss=0.31\r\n" });
+  await sleep(600); res.while_running = label(); res.proc = tab().proc;
+  window.__chs["t1"].onmessage({ type: "data", data: "done\r\n\x1b[1;32mdev@gpu-node-01\x1b[0m:\x1b[1;34m~/elsewhere\x1b[0m$ " });
+  await sleep(400); res.after_prompt = label();
+  const out = document.createElement("pre"); out.id = "titletest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
+if (q.get("report")) setTimeout(() => {
+  const sp = window.__spawns || [];
+  const t0 = sp[0]?.t ?? 0;
+  const out = document.createElement("pre"); out.id = "report";
+  out.textContent = JSON.stringify({
+    hostConn: JSON.parse(JSON.stringify(window.__app.hostConn)),
+    spawns: sp.length,
+    rounds: [...new Set(sp.map((x) => Math.round((x.t - t0) / 1000)))],
+    tabStates: window.__app.tabs.map((t) => `${t.id}:${t.host}:${t.state}`),
+  });
+  document.body.appendChild(out);
+}, Number(q.get("report")));
 if (q.get("edit")) setTimeout(()=>{ app.editing = {...defs[0]}; }, 600);
 if (q.get("view")==="tunnels-sel") setTimeout(()=>{ app.selected="gpu-node-01"; app.activate("@tunnels"); }, 400);
 </script></body></html>

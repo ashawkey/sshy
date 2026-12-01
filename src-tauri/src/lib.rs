@@ -45,6 +45,13 @@ fn pty_spawn(
 
 #[tauri::command]
 fn pty_write(ptys: State<'_, PtyManager>, id: String, data: String) -> Result<(), String> {
+    ptys.write(&id, data.as_bytes())
+}
+
+/// Raw bytes from xterm's onBinary (e.g. legacy mouse reports >= 0x80),
+/// which must not be re-encoded as UTF-8.
+#[tauri::command]
+fn pty_write_binary(ptys: State<'_, PtyManager>, id: String, data: Vec<u8>) -> Result<(), String> {
     ptys.write(&id, &data)
 }
 
@@ -56,6 +63,13 @@ fn pty_resize(ptys: State<'_, PtyManager>, id: String, cols: u16, rows: u16) -> 
 #[tauri::command]
 fn pty_kill(ptys: State<'_, PtyManager>, id: String) {
     ptys.kill(&id)
+}
+
+/// Called when the page (re)loads: terminals from a previous page load can
+/// no longer be reached, so don't leave their shells running.
+#[tauri::command]
+fn pty_kill_all(ptys: State<'_, PtyManager>) {
+    ptys.kill_all()
 }
 
 // ---------------------------------------------------------------------------
@@ -226,8 +240,10 @@ pub fn run() {
             platform,
             pty_spawn,
             pty_write,
+            pty_write_binary,
             pty_resize,
             pty_kill,
+            pty_kill_all,
             tunnels_get,
             tunnel_upsert,
             tunnel_delete,
