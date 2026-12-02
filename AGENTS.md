@@ -141,6 +141,8 @@ created once and appended to its slot (`TermSession.attach`), so switching tabs 
   hence the cast;
 - restored scrollback is written with `replaying = true`; input is dropped until xterm has parsed it, so
   xterm's answers to queries in old output don't reach the shell;
+- copy/paste on Windows/Linux is Ctrl+Shift+C/V; right-click opens a native Tauri menu (Copy/Paste labelled
+  with those keys) instead of the webview's, which advertises Ctrl+C/V. macOS keeps ⌘C/V and the webview menu;
 - OSC 52 writes go to the clipboard plugin (read requests are ignored); `onBinary` goes out through
   `pty_write_binary` as raw bytes;
 - `keySequence` (`lib/keys.ts`) handles keys xterm.js drops or encodes unhelpfully. Shift+Enter sends LF.

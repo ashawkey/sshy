@@ -6,6 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import { api, Channel, type PtyEvent, type PtyTarget } from "./api";
 import { isDark } from "./theme";
 import { keySequence, osc52Text } from "./keys";
@@ -125,6 +126,21 @@ export function historyKey(id: string) {
   return `history/${id}.txt`;
 }
 
+// Windows/Linux right-click menu. The webview's own one labels Copy/Paste
+// Ctrl+C/V, which in a terminal are interrupt and a literal ^V. One native
+// menu is shared by all terminals; its actions go to the one that opened it.
+let contextMenu: Promise<{ menu: Menu; copy: MenuItem }> | null = null;
+let menuTarget: TermSession | null = null;
+
+function terminalMenu() {
+  contextMenu ??= (async () => {
+    const copy = await MenuItem.new({ text: "Copy", accelerator: "Ctrl+Shift+C", action: () => menuTarget?.copy() });
+    const paste = await MenuItem.new({ text: "Paste", accelerator: "Ctrl+Shift+V", action: () => menuTarget?.paste() });
+    return { menu: await Menu.new({ items: [copy, paste] }), copy };
+  })();
+  return contextMenu;
+}
+
 export class TermSession {
   readonly el: HTMLDivElement;
   readonly term: Terminal;
@@ -197,8 +213,37 @@ export class TermSession {
       return true;
     });
 
+    if (!isMac) this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
+
     this.resizeObs = new ResizeObserver(() => this.scheduleFit());
     this.resizeObs.observe(this.el);
+  }
+
+  private showMenu(e: MouseEvent) {
+    e.preventDefault();
+    menuTarget = this;
+    const hasSelection = this.term.hasSelection();
+    void terminalMenu()
+      .then(async ({ menu, copy }) => {
+        await copy.setEnabled(hasSelection);
+        await menu.popup();
+      })
+      .catch(() => {});
+  }
+
+  /** Copy the selection to the system clipboard. */
+  copy() {
+    const sel = this.term.getSelection();
+    if (sel) void writeText(sel).catch(() => {});
+    this.term.focus();
+  }
+
+  /** Paste text from the system clipboard. */
+  paste() {
+    void readText()
+      .then((t) => t && this.term.paste(t))
+      .catch(() => {});
+    this.term.focus();
   }
 
   get isSsh() {
@@ -477,17 +522,10 @@ export class TermSession {
     // Cmd+C/V through the native Edit menu.)
     if (!isMac && e.ctrlKey && e.shiftKey && !e.altKey) {
       const k = e.key.toLowerCase();
-      if (k === "c") {
-        const sel = this.term.getSelection();
-        if (sel) void writeText(sel);
+      if (k === "c" || k === "v") {
         e.preventDefault();
-        return false;
-      }
-      if (k === "v") {
-        e.preventDefault();
-        void readText()
-          .then((t) => t && this.term.paste(t))
-          .catch(() => {});
+        if (k === "c") this.copy();
+        else this.paste();
         return false;
       }
     }
