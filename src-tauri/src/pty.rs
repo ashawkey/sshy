@@ -17,6 +17,9 @@ pub enum PtyEvent {
     /// the login shell, and its name (like VS Code's terminal titles). Local
     /// shells on Unix only; over ssh the remote side is invisible.
     Foreground { busy: bool, name: Option<String> },
+    /// The login shell's working directory (local shells on Linux/macOS), so
+    /// a restored tab can start there again.
+    Cwd { path: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,7 +74,8 @@ fn local_shell() -> CommandBuilder {
     }
 }
 
-fn ssh_command(host: &str) -> CommandBuilder {
+/// `ssh <host>`, optionally starting the remote login shell in `cwd`.
+fn ssh_command(host: &str, cwd: Option<&str>) -> CommandBuilder {
     let mut c = CommandBuilder::new("ssh");
     // Detect dead connections quickly (e.g. after the laptop wakes up) so
     // the frontend can reconnect instead of sitting on a frozen session.
@@ -79,8 +83,98 @@ fn ssh_command(host: &str) -> CommandBuilder {
         c.arg("-o");
         c.arg(opt);
     }
+    // ssh refuses a command line when the config sets RemoteCommand.
+    let remote = cwd.and_then(remote_shell_in).filter(|_| !has_remote_command(host));
+    if remote.is_some() {
+        c.arg("-t"); // a command alone gets no tty
+    }
     c.arg(host);
+    if let Some(r) = remote {
+        c.arg(r);
+    }
     c
+}
+
+/// Quote for a POSIX shell (also valid in fish).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Remote command that runs the login shell in `dir`, a directory read from
+/// the prompt (absolute or `~/…`). None for home or anything else. If the
+/// directory is gone, `cd` complains and the shell starts in home. Kept to
+/// syntax that sh, bash, zsh, fish and csh all accept.
+fn remote_shell_in(dir: &str) -> Option<String> {
+    let path = if let Some(rest) = dir.strip_prefix("~/") {
+        if rest.trim_end_matches('/').is_empty() {
+            return None;
+        }
+        format!("~/{}", sh_quote(rest))
+    } else if dir.starts_with('/') {
+        sh_quote(dir)
+    } else {
+        return None;
+    };
+    Some(format!("cd {path}; exec \"$SHELL\" -l"))
+}
+
+/// Whether the ssh config gives `host` a RemoteCommand (or can't be read).
+fn has_remote_command(host: &str) -> bool {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args(["-G", host])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("remotecommand ")),
+        _ => true,
+    }
+}
+
+/// Working directory of a process.
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: u32) -> Option<String> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let raw = &info.pvi_cdir.vip_path;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(raw.as_ptr() as *const u8, std::mem::size_of_val(raw))
+    };
+    let end = bytes.iter().position(|&b| b == 0)?;
+    let path = std::str::from_utf8(&bytes[..end]).ok()?;
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_cwd(_pid: u32) -> Option<String> {
+    None
 }
 
 /// Short name of a process (e.g. "zsh", "python3"), for tab titles.
@@ -135,6 +229,7 @@ impl PtyManager {
         target: Target,
         cols: u16,
         rows: u16,
+        cwd: Option<String>,
         on_event: Channel<PtyEvent>,
     ) -> Result<(), String> {
         let size = PtySize {
@@ -147,14 +242,19 @@ impl PtyManager {
             .openpty(size)
             .map_err(|e| format!("openpty failed: {e}"))?;
 
+        let cwd = cwd.filter(|d| !d.is_empty());
         let mut cmd = match &target {
             Target::Local => local_shell(),
-            Target::Ssh { host } => ssh_command(host),
+            Target::Ssh { host } => ssh_command(host, cwd.as_deref()),
         };
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        if let Some(home) = dirs::home_dir() {
-            cmd.cwd(home);
+        // A local shell starts in its previous directory if it still exists.
+        let local_dir = cwd
+            .filter(|d| matches!(target, Target::Local) && std::path::Path::new(d).is_dir())
+            .map(std::path::PathBuf::from);
+        if let Some(dir) = local_dir.or_else(dirs::home_dir) {
+            cmd.cwd(dir);
         }
 
         let mut child = pair
@@ -244,12 +344,14 @@ impl PtyManager {
     }
 
     /// Poll the terminal's foreground process group and report whenever it
-    /// changes (shell <-> program), with the process name. Ends with the session.
+    /// changes (shell <-> program), with the process name, and the shell's
+    /// working directory. Ends with the session.
     #[cfg(unix)]
     fn watch_foreground(&self, id: String, shell_pid: u32, on_event: Channel<PtyEvent>) {
         let sessions = self.sessions.clone();
         std::thread::spawn(move || {
             let mut last: Option<(i32, Option<String>)> = None;
+            let mut last_cwd: Option<String> = None;
             // Polls since the foreground group last changed. A process keeps
             // its pid across fork -> exec, so its name is re-read a few times
             // (right after fork it still carries our own name).
@@ -263,6 +365,14 @@ impl PtyManager {
                         None => return,
                     }
                 };
+                if let Some(cwd) = process_cwd(shell_pid) {
+                    if last_cwd.as_deref() != Some(cwd.as_str()) {
+                        last_cwd = Some(cwd.clone());
+                        if on_event.send(PtyEvent::Cwd { path: cwd }).is_err() {
+                            return;
+                        }
+                    }
+                }
                 let Some(pg) = leader else { continue };
                 let changed = last.as_ref().map(|(p, _)| *p) != Some(pg);
                 if changed {
@@ -314,7 +424,26 @@ impl PtyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf8;
+    use super::{decode_utf8, remote_shell_in};
+
+    #[test]
+    fn remote_shell_in_dir() {
+        let tail = "; exec \"$SHELL\" -l";
+        assert_eq!(remote_shell_in("~/proj").unwrap(), format!("cd ~/'proj'{tail}"));
+        assert_eq!(remote_shell_in("/srv/it's").unwrap(), format!("cd '/srv/it'\\''s'{tail}"));
+        assert_eq!(remote_shell_in("~"), None);
+        assert_eq!(remote_shell_in("~/"), None);
+        assert_eq!(remote_shell_in("~bob/x"), None);
+        assert_eq!(remote_shell_in("proj"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reads_own_cwd() {
+        let me = std::env::current_dir().unwrap();
+        let cwd = super::process_cwd(std::process::id()).unwrap();
+        assert_eq!(std::path::Path::new(&cwd), me);
+    }
 
     #[test]
     fn keeps_incomplete_sequence() {

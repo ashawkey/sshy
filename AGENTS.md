@@ -52,9 +52,12 @@ site/                       GitHub Pages landing page
 
 **Events** to the webview: `tunnel-status` (one `TunnelStatus` per change) and `system-resumed`.
 
-**`pty.rs` — terminals.** `pty_spawn(id, target, cols, rows, on_event)` opens a pty (portable-pty) running
+**`pty.rs` — terminals.** `pty_spawn(id, target, cols, rows, cwd, on_event)` opens a pty (portable-pty) running
 either the local login shell (`$SHELL -l`; `pwsh`/`powershell` on Windows) or
-`ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ConnectTimeout=10 <host>`. Output streams over a
+`ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ConnectTimeout=10 <host>`. `cwd` is the tab's last
+working directory: a local shell starts there if it still exists (else in home); for ssh an absolute or `~/…`
+path becomes `ssh -t <host> "cd <dir>; exec \"$SHELL\" -l"`, unless `ssh -G` shows a `RemoteCommand` for the
+host (ssh would refuse the command). Output streams over a
 per-spawn Tauri `Channel<PtyEvent>`:
 
 - `Data { data }` — UTF-8 text; an incomplete multi-byte sequence at a read boundary is carried over to the
@@ -65,6 +68,8 @@ per-spawn Tauri `Channel<PtyEvent>`:
   every 400 ms (`process_group_leader`) and reports changes plus the process name (`/proc/<pid>/comm` on
   Linux, `ps` elsewhere). The name is re-read a few times after a change because right after `fork` the child
   still carries sshy's own name.
+- `Cwd { path }` — the same thread reports changes of the shell's working directory (`/proc/<pid>/cwd` on
+  Linux, `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS).
 
 Each spawn gets a fresh id (`<tab>-<generation>`), so events from a killed pty can never reach a newer one.
 
@@ -174,8 +179,9 @@ hold, so other groups keep their positions. Dragging uses pointer events (4 px t
 gap computed from row midpoints, Escape cancels, the click that ends a drag is swallowed), not HTML5 drag and
 drop, which desktop webviews handle inconsistently. `Alt+↑/↓` reorders from the keyboard.
 
-**Persistence** — `store/session.json` holds the layout (selected host, `hostOrder`, tabs,
-active tab per host), written 300 ms after changes. `store/history/<tab>.txt` holds serialized scrollback
+**Persistence** — `store/session.json` holds the layout (selected host, `hostOrder`, tabs with their last
+`workdir` — the local shell's `Cwd` or the ssh prompt's `promptCwd` —, active tab per host), written 300 ms
+after changes. `store/history/<tab>.txt` holds serialized scrollback
 (3000 rows, no alternate buffer, no modes), written every 15 s for changed tabs and for all tabs in
 `onCloseRequested`. On startup the frontend first calls `pty_kill_all` (a webview reload would otherwise
 leave the previous page's shells running), then restores tabs and reconnects them. The theme choice is in

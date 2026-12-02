@@ -29,6 +29,8 @@ export interface SessionHooks {
   onProc(name: string | null): void;
   /** ssh tabs: working directory shown by the latest prompt. */
   onCwd(cwd: string): void;
+  /** The shell's working directory changed (see `TermSession.workdir`). */
+  onWorkdir(dir: string): void;
   /** ssh failed to connect or dropped (exit 255). `healthy`: it had been up a while. */
   onConnLost(error: string, healthy: boolean): void;
   /** ssh has stayed connected long enough to call the connection working. */
@@ -169,6 +171,9 @@ export class TermSession {
   /** Restored history is being parsed: xterm may answer queries in it, and
    *  those answers must not reach the shell as typed input. */
   private replaying = false;
+  /** Where the shell is: the local shell's cwd, or for ssh the prompt's
+   *  directory. New shells (restarts, reconnects, restored tabs) start there. */
+  workdir: string | null = null;
   state: ConnState = "connecting";
   dirty = false;
   disposed = false;
@@ -378,6 +383,8 @@ export class TermSession {
           }
         }
         if (this.isSsh) this.schedulePromptCheck();
+      } else if (ev.type === "cwd") {
+        this.setWorkdir(ev.path);
       } else if (ev.type === "foreground") {
         this.programRunning = ev.busy;
         if (!this.isSsh) this.hooks.onProc(ev.name);
@@ -386,7 +393,7 @@ export class TermSession {
       }
     };
     try {
-      await api.ptySpawn(ptyId, this.target, this.term.cols, this.term.rows, ch);
+      await api.ptySpawn(ptyId, this.target, this.term.cols, this.term.rows, this.workdir, ch);
       if (gen !== this.gen) return;
       this.sentSize = `${this.term.cols}x${this.term.rows}`;
       // The view may have been resized while the process was starting.
@@ -491,7 +498,14 @@ export class TermSession {
         this.lastCwd = cwd;
         this.hooks.onCwd(cwd);
       }
+      if (cwd) this.setWorkdir(cwd);
     }, 150);
+  }
+
+  private setWorkdir(dir: string) {
+    if (dir === this.workdir) return;
+    this.workdir = dir;
+    this.hooks.onWorkdir(dir);
   }
 
   /** xterm's onBinary: one char per byte (e.g. legacy mouse reports >= 0x80). */

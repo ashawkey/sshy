@@ -40,7 +40,8 @@ export interface TunnelStatus {
 export type PtyEvent =
   | { type: "data"; data: string }
   | { type: "exit"; code: number }
-  | { type: "foreground"; busy: boolean; name: string | null };
+  | { type: "foreground"; busy: boolean; name: string | null }
+  | { type: "cwd"; path: string };
 export type PtyTarget = { kind: "local" } | { kind: "ssh"; host: string };
 
 export const api = {
@@ -48,8 +49,9 @@ export const api = {
   listHosts: () => invoke<HostEntry[]>("list_hosts"),
   sshConfigPath: () => invoke<string | null>("ssh_config_path"),
 
-  ptySpawn: (id: string, target: PtyTarget, cols: number, rows: number, onEvent: Channel<PtyEvent>) =>
-    invoke<void>("pty_spawn", { id, target, cols, rows, onEvent }),
+  /** `cwd`: directory to start in (local path, or for ssh one read from the prompt). */
+  ptySpawn: (id: string, target: PtyTarget, cols: number, rows: number, cwd: string | null, onEvent: Channel<PtyEvent>) =>
+    invoke<void>("pty_spawn", { id, target, cols, rows, cwd, onEvent }),
   ptyWrite: (id: string, data: string) => invoke<void>("pty_write", { id, data }),
   ptyWriteBinary: (id: string, data: number[]) => invoke<void>("pty_write_binary", { id, data }),
   ptyResize: (id: string, cols: number, rows: number) => invoke<void>("pty_resize", { id, cols, rows }),

@@ -122,9 +122,11 @@ If you end a session yourself (`exit`), the tab stays open with a **Reconnect** 
 
 ### Sessions and history
 
-Open tabs, their titles, the sidebar layout and each terminal's scrollback (the last 3000 lines) are saved and
-restored the next time you start sshy, and ssh tabs reconnect automatically. Programs that were running on the
-server are not restored — use `tmux` or `screen` on the server for that.
+Open tabs, their titles, working directories, the sidebar layout and each terminal's scrollback (the last 3000
+lines) are saved and restored the next time you start sshy, and ssh tabs reconnect automatically. A shell that
+is restarted or reconnected starts in the directory it was last in (for ssh tabs, the one shown in the prompt;
+skipped for hosts with a `RemoteCommand`). Programs that were running on the server are not restored — use
+`tmux` or `screen` on the server for that.
 
 ## Keyboard shortcuts
 

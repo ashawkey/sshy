@@ -19,6 +19,8 @@ export interface TabInfo {
   proc?: string | null;
   /** ssh tabs: directory from the latest prompt (idle title). */
   cwd?: string;
+  /** Shell's working directory, saved so a restored tab starts there. */
+  workdir?: string;
   state: ConnState;
   /** Extra state info, e.g. exit code. */
   detail?: StateDetail;
@@ -43,7 +45,7 @@ interface SavedLayout {
   selected: string;
   /** User's drag-and-drop order of ssh hosts (names). */
   hostOrder?: string[];
-  tabs: { id: string; host: string; title: string }[];
+  tabs: { id: string; host: string; title: string; workdir?: string }[];
   activeByHost: Record<string, string>;
 }
 
@@ -205,11 +207,19 @@ class AppState {
         const t = this.tabs.find((x) => x.id === tab.id);
         if (t) t.cwd = cwd;
       },
+      onWorkdir: (dir) => {
+        const t = this.tabs.find((x) => x.id === tab.id);
+        if (t) {
+          t.workdir = dir;
+          this.persistLayout();
+        }
+      },
       onConnLost: (error, healthy) => this.hostLost(tab.host, error, healthy),
       onHealthy: () => this.hostHealthy(tab.host),
       requestRetry: () => this.reconnectHost(tab.host),
       isAppShortcut: (e) => matchShortcut(e) !== null,
     }, this.fontSize);
+    s.workdir = tab.workdir ?? null;
     this.sessions.set(tab.id, s);
     return s;
   }
@@ -440,7 +450,7 @@ class AppState {
     const layout: SavedLayout = {
       selected: this.selected,
       hostOrder: $state.snapshot(this.hostOrder),
-      tabs: this.tabs.map(({ id, host, title }) => ({ id, host, title })),
+      tabs: this.tabs.map(({ id, host, title, workdir }) => ({ id, host, title, workdir })),
       activeByHost: $state.snapshot(this.activeByHost),
     };
     await api.storeWrite(LAYOUT_KEY, JSON.stringify(layout)).catch(() => {});

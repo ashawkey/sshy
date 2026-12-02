@@ -38,9 +38,10 @@ fn pty_spawn(
     target: Target,
     cols: u16,
     rows: u16,
+    cwd: Option<String>,
     on_event: Channel<PtyEvent>,
 ) -> Result<(), String> {
-    ptys.spawn(id, target, cols, rows, on_event)
+    ptys.spawn(id, target, cols, rows, cwd, on_event)
 }
 
 #[tauri::command]
