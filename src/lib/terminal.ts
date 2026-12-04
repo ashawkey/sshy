@@ -10,7 +10,7 @@ import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import { api, Channel, type PtyEvent, type PtyTarget } from "./api";
 import { isDark } from "./theme";
 import { keySequence, osc52Text } from "./keys";
-import { isPromptLine, parseSubmittedLine, promptCwd } from "./command";
+import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
 
@@ -50,6 +50,7 @@ const HEALTHY_AFTER = 12_000;
 const RESIZE_DEBOUNCE = 120;
 const HISTORY_ROWS = 3000;
 const isMac = navigator.userAgent.includes("Mac");
+const isWin = navigator.userAgent.includes("Windows");
 
 const LIGHT: ITheme = {
   background: "#fbfcfe",
@@ -217,6 +218,21 @@ export class TermSession {
       if (text !== null && !this.replaying) void writeText(text).catch(() => {});
       return true;
     });
+    // OSC 7 (file://host/path) & OSC 9;9 (Windows Terminal / PowerShell):
+    // shells that emit these report their working directory directly.
+    this.term.parser.registerOscHandler(7, (payload) => {
+      if (!this.replaying) {
+        const dir = osc7Cwd(payload);
+        if (dir) this.setWorkdir(dir);
+      }
+      return true;
+    });
+    this.term.parser.registerOscHandler(9, (payload) => {
+      const dir = osc9Cwd(payload);
+      if (dir === null) return false;
+      if (!this.replaying) this.setWorkdir(dir);
+      return true;
+    });
 
     if (!isMac) this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
 
@@ -382,7 +398,7 @@ export class TermSession {
             }, HEALTHY_AFTER);
           }
         }
-        if (this.isSsh) this.schedulePromptCheck();
+        if (this.isSsh || isWin) this.schedulePromptCheck();
       } else if (ev.type === "cwd") {
         this.setWorkdir(ev.path);
       } else if (ev.type === "foreground") {
@@ -485,12 +501,32 @@ export class TermSession {
     this.setCmd(parsed.name);
   }
 
+  /** The logical line before the cursor (joining soft-wrapped rows). */
+  private cursorBefore(): string {
+    const b = this.term.buffer.active;
+    let y = b.baseY + b.cursorY;
+    const cur = b.getLine(y);
+    if (!cur) return "";
+    const rows = [cur.translateToString(false, 0, b.cursorX)];
+    for (let line = cur; line.isWrapped && y > 0; ) {
+      line = b.getLine(--y)!;
+      if (!line) break;
+      rows.unshift(line.translateToString(false));
+    }
+    return rows.join("");
+  }
+
   private schedulePromptCheck() {
     if (this.promptTimer) clearTimeout(this.promptTimer);
     this.promptTimer = setTimeout(() => {
       const b = this.term.buffer.active;
       if (b.type !== "normal") return;
-      const before = b.getLine(b.baseY + b.cursorY)?.translateToString(false, 0, b.cursorX) ?? "";
+      const before = this.cursorBefore();
+      if (!this.isSsh) {
+        const cwd = windowsPromptCwd(before);
+        if (cwd) this.setWorkdir(cwd);
+        return;
+      }
       if (!isPromptLine(before, this.cmd ? this.cmdPrompt : "")) return;
       if (this.cmd) this.setCmd(null);
       const cwd = promptCwd(before);

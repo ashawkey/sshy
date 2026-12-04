@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "bin/conpty.dll": "conpty.dll",
+      "bin/OpenConsole.exe": "OpenConsole.exe"
+    }
+  }
+}

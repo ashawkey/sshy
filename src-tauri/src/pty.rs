@@ -118,6 +118,19 @@ fn remote_shell_in(dir: &str) -> Option<String> {
     Some(format!("cd {path}; exec \"$SHELL\" -l"))
 }
 
+/// Resolve a saved local working directory (expanding leading `~`), returning
+/// it only if it still exists as a directory.
+fn resolve_local_dir(dir: &str) -> Option<std::path::PathBuf> {
+    let path = if dir == "~" {
+        dirs::home_dir()?
+    } else if let Some(rest) = dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
+        dirs::home_dir()?.join(rest)
+    } else {
+        std::path::PathBuf::from(dir)
+    };
+    path.is_dir().then_some(path)
+}
+
 /// Whether the ssh config gives `host` a RemoteCommand (or can't be read).
 fn has_remote_command(host: &str) -> bool {
     let mut cmd = std::process::Command::new("ssh");
@@ -251,8 +264,9 @@ impl PtyManager {
         cmd.env("COLORTERM", "truecolor");
         // A local shell starts in its previous directory if it still exists.
         let local_dir = cwd
-            .filter(|d| matches!(target, Target::Local) && std::path::Path::new(d).is_dir())
-            .map(std::path::PathBuf::from);
+            .as_deref()
+            .filter(|_| matches!(target, Target::Local))
+            .and_then(resolve_local_dir);
         if let Some(dir) = local_dir.or_else(dirs::home_dir) {
             cmd.cwd(dir);
         }
@@ -424,7 +438,15 @@ impl PtyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_utf8, remote_shell_in};
+    use super::{decode_utf8, remote_shell_in, resolve_local_dir};
+
+    #[test]
+    fn resolves_local_dir() {
+        let me = std::env::current_dir().unwrap();
+        assert_eq!(resolve_local_dir(me.to_str().unwrap()), Some(me));
+        assert_eq!(resolve_local_dir("~"), dirs::home_dir().filter(|p| p.is_dir()));
+        assert_eq!(resolve_local_dir("/definitely/does/not/exist/sshy-test"), None);
+    }
 
     #[test]
     fn remote_shell_in_dir() {

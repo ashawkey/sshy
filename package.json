@@ -8,6 +8,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
+    "fetch:conpty": "node scripts/fetch-conpty.mjs",
     "test": "node --experimental-strip-types --no-warnings --test 'tests/*.test.mts'",
     "test:rust": "cd src-tauri && cargo test"
   },

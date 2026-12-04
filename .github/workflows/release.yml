@@ -69,10 +69,11 @@ jobs:
               cp $B/release/bundle/appimage/*.AppImage out/sshy-linux-x86_64.AppImage ;;
             windows)
               cp $B/release/bundle/nsis/*-setup.exe out/sshy-windows-x64-setup.exe
-              # Portable: the release exe is self-contained (frontend embedded);
-              # it only needs the WebView2 runtime that ships with Windows 10/11.
-              mkdir portable && cp $B/release/sshy.exe portable/sshy.exe
-              (cd portable && 7z a -tzip ../out/sshy-windows-x64-portable.zip sshy.exe) ;;
+              # Portable: the release exe embeds the frontend; bundle conpty.dll
+              # and OpenConsole.exe alongside it so Windows 10/11 uses modern ConPTY.
+              mkdir portable
+              cp $B/release/sshy.exe src-tauri/bin/conpty.dll src-tauri/bin/OpenConsole.exe portable/
+              (cd portable && 7z a -tzip ../out/sshy-windows-x64-portable.zip sshy.exe conpty.dll OpenConsole.exe) ;;
           esac
           ls -la out
 

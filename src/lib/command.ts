@@ -70,6 +70,48 @@ export function promptCwd(prompt: string): string | null {
   return m ? m[1] : null;
 }
 
+/**
+ * Working directory shown in a Windows shell prompt (PowerShell, cmd.exe,
+ * starship/custom prompts with a drive or `~\` path).
+ */
+export function windowsPromptCwd(beforeCursor: string): string | null {
+  const m =
+    /^(?:\([^)]+\)\s+|\[[^\]]+\]\s+)*PS (?:Microsoft\.PowerShell\.Core\\FileSystem::)?([A-Za-z]:\\[^<>|"?*\r\n]*|\\\\[^<>|"?*\r\n]+)>+\s*$/.exec(
+      beforeCursor,
+    ) ??
+    /^([A-Za-z]:\\[^<>|"?*\r\n]*)>\s*$/.exec(beforeCursor) ??
+    /(?:^|\s)((?:[A-Za-z]:\\|~\\)[^\s<>|"?*\r\n]*)\s*[$#%❯›»]\s*$/.exec(beforeCursor);
+  if (!m) return null;
+  const raw = m[1].trim();
+  if (!raw) return null;
+  return /^[A-Za-z]:\\+$/.test(raw) ? raw.slice(0, 3) : raw.replace(/\\+$/, "");
+}
+
+/** Working directory from an OSC 7 sequence (`file://host/path`). */
+export function osc7Cwd(data: string): string | null {
+  const m = /^file:\/\/[^/]*(\/.*)$/i.exec(data.trim());
+  if (!m) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+  // Windows file URI: /C:/Users/foo -> C:\Users\foo
+  if (/^\/[A-Za-z]:(?:\/|$)/.test(path)) {
+    const win = path.slice(1).replace(/\//g, "\\");
+    return win.length === 2 ? win + "\\" : win;
+  }
+  return path || null;
+}
+
+/** Working directory from an OSC 9;9 sequence (`9;<path>`, Windows Terminal / pwsh). */
+export function osc9Cwd(data: string): string | null {
+  if (!data.startsWith("9;")) return null;
+  const dir = data.slice(2).trim();
+  return dir || null;
+}
+
 /** Compact label for a directory: its last component ("~" and "/" as is). */
 export function dirLabel(cwd: string): string {
   if (cwd === "~" || cwd === "/") return cwd;
