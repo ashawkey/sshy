@@ -48,6 +48,7 @@ export const api = {
   platform: () => invoke<string>("platform"),
   listHosts: () => invoke<HostEntry[]>("list_hosts"),
   sshConfigPath: () => invoke<string | null>("ssh_config_path"),
+  openSshConfig: () => invoke<void>("open_ssh_config"),
 
   /** `cwd`: directory to start in (local path, or for ssh one read from the prompt). */
   ptySpawn: (id: string, target: PtyTarget, cols: number, rows: number, cwd: string | null, onEvent: Channel<PtyEvent>) =>

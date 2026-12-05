@@ -112,8 +112,8 @@ export function osc9Cwd(data: string): string | null {
   return dir || null;
 }
 
-/** Compact label for a directory: its last component ("~" and "/" as is). */
+/** Compact label for a directory: its last component ("~", "/" and drive roots as is). */
 export function dirLabel(cwd: string): string {
-  if (cwd === "~" || cwd === "/") return cwd;
-  return cwd.replace(/\/+$/, "").split("/").pop() || cwd;
+  if (cwd === "~" || cwd === "/" || /^[A-Za-z]:[\\/]*$/.test(cwd)) return cwd;
+  return cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || cwd;
 }

@@ -4,8 +4,15 @@ mod tunnels;
 
 use pty::{PtyEvent, PtyManager, Target};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{
+    ipc::Channel,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, RunEvent, State,
+};
+use tauri_plugin_opener::OpenerExt;
 use tunnels::{TunnelDef, TunnelManager, TunnelsSnapshot};
 
 // ---------------------------------------------------------------------------
@@ -20,6 +27,21 @@ fn list_hosts() -> Vec<sshconfig::HostEntry> {
 #[tauri::command]
 fn ssh_config_path() -> Option<String> {
     sshconfig::config_path().map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_ssh_config(app: AppHandle) -> Result<(), String> {
+    let config = sshconfig::config_path().ok_or("cannot locate ~/.ssh/config")?;
+    let target = if config.exists() {
+        config
+    } else if let Some(dir) = sshconfig::ssh_dir().filter(|d| d.exists()) {
+        dir
+    } else {
+        return Err("~/.ssh/config does not exist yet".into());
+    };
+    app.opener()
+        .open_path(target.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -138,13 +160,19 @@ fn store_read(app: AppHandle, name: String) -> Result<Option<String>, String> {
 
 #[tauri::command]
 fn store_write(app: AppHandle, name: String, content: String) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let p = store_path(&app, &name)?;
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = p.with_extension("tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -219,6 +247,44 @@ fn spawn_wake_detector(app: AppHandle) {
     });
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show sshy", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit sshy", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("sshy")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     fix_path_env();
@@ -232,12 +298,14 @@ pub fn run() {
             let tunnels = TunnelManager::new(app.handle().clone(), dir.join("tunnels.json"));
             tunnels.start_enabled();
             app.manage(tunnels);
+            let _ = setup_tray(app);
             spawn_wake_detector(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_hosts,
             ssh_config_path,
+            open_ssh_config,
             platform,
             pty_spawn,
             pty_write,
@@ -259,8 +327,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building sshy");
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            show_main_window(handle);
+        }
+        RunEvent::Exit => {
             if let Some(t) = handle.try_state::<TunnelManager>() {
                 t.shutdown();
             }
@@ -268,5 +343,6 @@ pub fn run() {
                 p.kill_all();
             }
         }
+        _ => {}
     });
 }

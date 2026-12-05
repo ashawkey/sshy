@@ -1,5 +1,6 @@
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -148,7 +149,11 @@ export class TermSession {
   readonly el: HTMLDivElement;
   readonly term: Terminal;
   private fit = new FitAddon();
+  private search = new SearchAddon();
   private serializer = new SerializeAddon();
+  private webgl: WebglAddon | null = null;
+  private webglDisabled = false;
+  private visible = false;
   private opened = false;
   private gen = 0;
   private ptyId: string | null = null;
@@ -200,6 +205,7 @@ export class TermSession {
       theme: terminalTheme(),
     });
     this.term.loadAddon(this.fit);
+    this.term.loadAddon(this.search);
     this.term.loadAddon(this.serializer);
     // Emoji and CJK take the widths current programs assume; the default
     // Unicode 6 table misplaces the cursor after them.
@@ -277,18 +283,95 @@ export class TermSession {
     if (this.opened) return;
     this.term.open(this.el);
     this.opened = true;
+    if (this.visible) this.enableWebgl();
+    // Glyph metrics can change once the monospace font finishes loading.
+    document.fonts?.ready.then(() => this.scheduleFit()).catch(() => {});
+    this.scheduleFit();
+  }
+
+  private enableWebgl() {
+    if (this.webgl || this.webglDisabled || !this.opened) return;
     // GPU rendering keeps typing and heavy output responsive; fall back to the
     // DOM renderer when WebGL is unavailable or its context is lost.
     try {
       const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+        if (this.webgl === webgl) this.webgl = null;
+      });
       this.term.loadAddon(webgl);
+      this.webgl = webgl;
     } catch {
-      /* keep the DOM renderer */
+      this.webglDisabled = true;
     }
-    // Glyph metrics can change once the monospace font finishes loading.
-    document.fonts?.ready.then(() => this.scheduleFit()).catch(() => {});
-    this.scheduleFit();
+  }
+
+  private disableWebgl() {
+    if (!this.webgl) return;
+    this.webgl.dispose();
+    this.webgl = null;
+  }
+
+  /** Only the visible terminal holds a WebGL context, avoiding browser limits. */
+  setVisible(visible: boolean) {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    if (visible) {
+      this.enableWebgl();
+      this.fitNow();
+    } else {
+      this.disableWebgl();
+    }
+  }
+
+  private searchDecorations(): ISearchOptions["decorations"] {
+    return isDark()
+      ? {
+          matchBackground: "#4b3d17",
+          matchBorder: "#8a6d1f",
+          matchOverviewRuler: "#e5b45a",
+          activeMatchBackground: "#d99b1e",
+          activeMatchBorder: "#ffd470",
+          activeMatchColorOverviewRuler: "#ffd470",
+        }
+      : {
+          matchBackground: "#fde68a",
+          matchBorder: "#d97706",
+          matchOverviewRuler: "#d97706",
+          activeMatchBackground: "#f59e0b",
+          activeMatchBorder: "#b45309",
+          activeMatchColorOverviewRuler: "#b45309",
+        };
+  }
+
+  findNext(term: string, opts: { caseSensitive?: boolean; regex?: boolean } = {}): boolean {
+    if (!term) {
+      this.search.clearDecorations();
+      return false;
+    }
+    return this.search.findNext(term, {
+      ...opts,
+      decorations: this.searchDecorations(),
+    });
+  }
+
+  findPrevious(term: string, opts: { caseSensitive?: boolean; regex?: boolean } = {}): boolean {
+    if (!term) {
+      this.search.clearDecorations();
+      return false;
+    }
+    return this.search.findPrevious(term, {
+      ...opts,
+      decorations: this.searchDecorations(),
+    });
+  }
+
+  clearSearch() {
+    this.search.clearDecorations();
+  }
+
+  onSearchResults(cb: (res: { resultIndex: number; resultCount: number }) => void) {
+    return this.search.onDidChangeResults(cb);
   }
 
   private scheduleFit() {
@@ -587,6 +670,7 @@ export class TermSession {
     this.gen++;
     for (const t of [this.healthyTimer, this.resizeTimer, this.cmdTimer, this.promptTimer]) if (t) clearTimeout(t);
     if (this.ptyId) void api.ptyKill(this.ptyId).catch(() => {});
+    this.disableWebgl();
     this.resizeObs.disconnect();
     this.term.dispose();
     this.el.remove();

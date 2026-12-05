@@ -113,6 +113,113 @@ pub struct TunnelManager {
     /// pid + command line of every spawned child, so that orphans left by a
     /// crash / force-quit can be cleaned up on the next launch.
     pids: Arc<Mutex<HashMap<String, PidEntry>>>,
+    /// Windows: a Job Object with KILL_ON_JOB_CLOSE so tunnel processes never
+    /// outlive sshy even after a crash or force-quit.
+    #[cfg(windows)]
+    job: Arc<Option<win_job::JobObject>>,
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct JobObject(Handle);
+    unsafe impl Send for JobObject {}
+    unsafe impl Sync for JobObject {}
+
+    impl JobObject {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(h);
+                    return None;
+                }
+                Some(Self(h))
+            }
+        }
+
+        pub fn assign(&self, child: &Child) {
+            unsafe {
+                AssignProcessToJobObject(self.0, child.as_raw_handle());
+            }
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,11 +251,26 @@ fn kill_orphans(entries: &HashMap<String, PidEntry>) {
 fn kill_orphans(_entries: &HashMap<String, PidEntry>) {}
 
 /// Stop a child and whatever it started (e.g. `npm run dev` → node): on Unix
-/// each child leads its own process group, which gets SIGTERM first.
+/// each child leads its own process group, which gets SIGTERM first with a
+/// brief grace period before SIGKILL. Must be called without holding `State`.
 fn kill_child(c: &mut Child) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(c.id() as i32), libc::SIGTERM);
+    {
+        let pgid = -(c.id() as i32);
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            match c.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
     }
     let _ = c.kill();
     let _ = c.wait();
@@ -426,6 +548,8 @@ impl TunnelManager {
             app,
             path,
             pids: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(windows)]
+            job: Arc::new(win_job::JobObject::new()),
         }
     }
 
@@ -449,19 +573,49 @@ impl TunnelManager {
     }
 
     fn save(&self, st: &State) {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(json) = serde_json::to_string_pretty(&st.defs) {
-            let tmp = self.path.with_extension("json.tmp");
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = self.path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
             if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+                if std::fs::rename(&tmp, &self.path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }
 
     fn emit(&self, status: &TunnelStatus) {
         let _ = self.app.emit("tunnel-status", status);
+        if let Some(tray) = self.app.tray_by_id("main") {
+            let (running, enabled) = {
+                let st = self.state.lock().unwrap();
+                let enabled = st.defs.iter().filter(|d| d.enabled).count();
+                let running = st
+                    .defs
+                    .iter()
+                    .filter(|d| {
+                        d.enabled
+                            && st
+                                .rt
+                                .get(&d.id)
+                                .is_some_and(|r| r.status.state == "running")
+                    })
+                    .count();
+                (running, enabled)
+            };
+            let tip = if enabled == 0 {
+                "sshy".to_string()
+            } else if running == enabled {
+                format!("sshy — {running} tunnel{} running", if running == 1 { "" } else { "s" })
+            } else {
+                format!("sshy — {running}/{enabled} tunnels running")
+            };
+            let _ = tray.set_tooltip(Some(tip));
+        }
     }
 
     pub fn snapshot(&self) -> TunnelsSnapshot {
@@ -590,27 +744,34 @@ impl TunnelManager {
     }
 
     pub fn shutdown(&self) {
-        let mut st = self.state.lock().unwrap();
-        for r in st.rt.values_mut() {
-            r.generation += 1;
-            if let Some(mut c) = r.child.take() {
-                kill_child(&mut c);
-            }
+        let mut children: Vec<Child> = {
+            let mut st = self.state.lock().unwrap();
+            st.rt
+                .values_mut()
+                .filter_map(|r| {
+                    r.generation += 1;
+                    r.child.take()
+                })
+                .collect()
+        };
+        for c in &mut children {
+            kill_child(c);
         }
         let _ = std::fs::remove_file(self.path.with_file_name("tunnel-pids.json"));
     }
 
     fn stop_runtime(&self, id: &str) {
-        let status = {
+        let (child, status) = {
             let mut st = self.state.lock().unwrap();
             let Some(r) = st.rt.get_mut(id) else { return };
             r.generation += 1;
-            if let Some(mut c) = r.child.take() {
-                kill_child(&mut c);
-            }
+            let child = r.child.take();
             r.status = TunnelStatus::stopped(id);
-            r.status.clone()
+            (child, r.status.clone())
         };
+        if let Some(mut c) = child {
+            kill_child(&mut c);
+        }
         self.emit(&status);
         self.kick_dependents(id);
     }
@@ -645,17 +806,18 @@ impl TunnelManager {
     }
 
     fn start(&self, id: &str) {
-        let generation = {
+        let (child, generation) = {
             let mut st = self.state.lock().unwrap();
             let Some(r) = st.rt.get_mut(id) else { return };
             r.generation += 1;
-            if let Some(mut c) = r.child.take() {
-                kill_child(&mut c);
-            }
+            let child = r.child.take();
             r.kick = false;
             r.status.restarts = 0;
-            r.generation
+            (child, r.generation)
         };
+        if let Some(mut c) = child {
+            kill_child(&mut c);
+        }
         let this = self.clone();
         let id = id.to_string();
         std::thread::spawn(move || this.supervise(id, generation));
@@ -782,6 +944,10 @@ impl TunnelManager {
             let exit_message: String = match spawn_result {
                 Err(e) => format!("failed to start `{program}`: {e}"),
                 Ok(mut child) => {
+                    #[cfg(windows)]
+                    if let Some(job) = self.job.as_ref() {
+                        job.assign(&child);
+                    }
                     let pid = child.id();
                     self.record_pid(
                         &id,
@@ -825,17 +991,19 @@ impl TunnelManager {
                             }
                         });
                     }
-                    {
+                    let stale = {
                         let mut st = self.state.lock().unwrap();
-                        let Some(r) = st.rt.get_mut(&id) else {
-                            kill_child(&mut child);
-                            return;
-                        };
-                        if r.generation != gen {
-                            kill_child(&mut child);
-                            return;
+                        match st.rt.get_mut(&id) {
+                            Some(r) if r.generation == gen => {
+                                r.child = Some(child);
+                                None
+                            }
+                            _ => Some(child),
                         }
-                        r.child = Some(child);
+                    };
+                    if let Some(mut c) = stale {
+                        kill_child(&mut c);
+                        return;
                     }
                     self.log(&id, format!("$ {}", preview(&def).unwrap_or_default()));
                     if !self.set_status(&id, gen, |s| {
@@ -853,7 +1021,7 @@ impl TunnelManager {
                     // Monitor loop.
                     loop {
                         std::thread::sleep(Duration::from_millis(300));
-                        let exited = {
+                        let (kicked_child, exited) = {
                             let mut st = self.state.lock().unwrap();
                             let Some(r) = st.rt.get_mut(&id) else { return };
                             if r.generation != gen {
@@ -861,13 +1029,10 @@ impl TunnelManager {
                             }
                             if r.kick {
                                 r.kick = false;
-                                if let Some(mut c) = r.child.take() {
-                                    kill_child(&mut c);
-                                }
                                 backoff_idx = 0;
-                                Some(RESTARTED.to_string())
+                                (r.child.take(), Some(RESTARTED.to_string()))
                             } else {
-                                match r.child.as_mut().map(|c| c.try_wait()) {
+                                let msg = match r.child.as_mut().map(|c| c.try_wait()) {
                                     Some(Ok(Some(status))) => {
                                         r.child = None;
                                         let what = match status.code() {
@@ -885,9 +1050,13 @@ impl TunnelManager {
                                         Some(e.to_string())
                                     }
                                     None => Some("process lost".into()),
-                                }
+                                };
+                                (None, msg)
                             }
                         };
+                        if let Some(mut c) = kicked_child {
+                            kill_child(&mut c);
+                        }
                         if let Some(msg) = exited {
                             break msg;
                         }
@@ -1056,5 +1225,11 @@ mod tests {
         c.command = Some("ssh -N -D 1080 bastion".into());
         assert!(uses_network(&c));
         assert!(uses_network(&def(TunnelKind::Local)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_windows_job_object() {
+        assert!(win_job::JobObject::new().is_some());
     }
 }

@@ -10,6 +10,7 @@ use tauri::ipc::Channel;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[allow(dead_code)]
 pub enum PtyEvent {
     Data { data: String },
     Exit { code: i32 },
@@ -131,6 +132,15 @@ fn resolve_local_dir(dir: &str) -> Option<std::path::PathBuf> {
     path.is_dir().then_some(path)
 }
 
+/// Parse `ssh -G` output to see if a non-`none` RemoteCommand is configured.
+fn ssh_g_has_remote_command(stdout: &str) -> bool {
+    stdout.lines().any(|l| {
+        l.strip_prefix("remotecommand ")
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
+    })
+}
+
 /// Whether the ssh config gives `host` a RemoteCommand (or can't be read).
 fn has_remote_command(host: &str) -> bool {
     let mut cmd = std::process::Command::new("ssh");
@@ -143,9 +153,9 @@ fn has_remote_command(host: &str) -> bool {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     match cmd.output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| l.starts_with("remotecommand ")),
+        Ok(out) if out.status.success() => {
+            ssh_g_has_remote_command(&String::from_utf8_lossy(&out.stdout))
+        }
         _ => true,
     }
 }
@@ -438,7 +448,15 @@ impl PtyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_utf8, remote_shell_in, resolve_local_dir};
+    use super::{decode_utf8, remote_shell_in, resolve_local_dir, ssh_g_has_remote_command};
+
+    #[test]
+    fn detects_remote_command() {
+        assert!(!ssh_g_has_remote_command("user alice\nremotecommand none\nport 22\n"));
+        assert!(!ssh_g_has_remote_command("user alice\nremotecommand NONE\n"));
+        assert!(!ssh_g_has_remote_command("user alice\nport 22\n"));
+        assert!(ssh_g_has_remote_command("user alice\nremotecommand tmux attach\n"));
+    }
 
     #[test]
     fn resolves_local_dir() {

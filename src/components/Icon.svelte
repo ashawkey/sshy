@@ -1,6 +1,8 @@
 <script lang="ts" module>
   const PATHS: Record<string, string> = {
     sidebar: "M4 5h16v14H4zM9 5v14",
+    splitH: "M4 5h16v14H4zM12 5v14",
+    splitV: "M4 5h16v14H4zM4 12h16",
     plus: "M12 5v14M5 12h14",
     close: "M6 6l12 12M18 6L6 18",
     refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",

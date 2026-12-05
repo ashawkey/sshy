@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { app, LOCAL, matchShortcut, MAX_HOST_FAILURES, TUNNELS_TAB } from "./lib/app.svelte";
-  import Icon from "./components/Icon.svelte";
+  import { app, matchShortcut, SIDEBAR_DEFAULT, TUNNELS_TAB } from "./lib/app.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import TabBar from "./components/TabBar.svelte";
   import TunnelsPanel from "./components/TunnelsPanel.svelte";
   import TunnelEditor from "./components/TunnelEditor.svelte";
+  import QuickSwitcher from "./components/QuickSwitcher.svelte";
+  import SplitLayout from "./components/SplitLayout.svelte";
 
   onMount(() => {
     void app.init();
@@ -13,6 +14,7 @@
       if (app.editing) return;
       const s = matchShortcut(e);
       if (!s) return;
+      if (app.quickSwitchOpen && s !== "quickSwitch") return;
       e.preventDefault();
       e.stopPropagation();
       app.runShortcut(s);
@@ -22,96 +24,87 @@
     return () => window.removeEventListener("keydown", onKey, true);
   });
 
-  // Ticks the reconnect countdown in the status pill.
+  // Ticks the reconnect countdown only while a host is actively waiting to retry.
   let now = $state(Date.now());
-  onMount(() => {
+  const hasRetrying = $derived(
+    Object.values(app.hostConn).some((c) => c.state === "retrying" && c.retryAt != null),
+  );
+  $effect(() => {
+    if (!hasRetrying) return;
+    now = Date.now();
     const t = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(t);
   });
 
-  function reconnect(host: string) {
-    app.reconnectHost(host);
-    app.sessions.get(app.active)?.focus();
+  // Sidebar drag-to-resize state.
+  let resizing = $state(false);
+  function startResize(e: PointerEvent) {
+    if (e.button !== 0 || app.sidebarCollapsed) return;
+    e.preventDefault();
+    resizing = true;
+    const startX = e.clientX;
+    const startW = app.sidebarWidth;
+    const onMove = (ev: PointerEvent) => {
+      app.setSidebarWidth(startW + (ev.clientX - startX));
+    };
+    const onUp = () => {
+      resizing = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
-  function retry(id: string) {
-    const s = app.sessions.get(id);
-    s?.retryNow();
-    s?.focus();
-  }
-
-  /** Mount a tab's xterm element into its slot. */
-  function terminalSlot(node: HTMLElement, id: string) {
-    app.sessions.get(id)?.attach(node);
-  }
-
-  // Focus the terminal whenever the visible tab changes.
+  // Keep WebGL only on the visible terminals (one per split group), and focus the active one.
   $effect(() => {
-    const id = app.active;
-    if (id === TUNNELS_TAB || app.editing) return;
+    const visible = app.visibleTabIds;
+    const activeId = app.active;
+    const modalOpen = Boolean(app.editing || app.quickSwitchOpen);
+    for (const t of app.tabs) {
+      app.sessions.get(t.id)?.setVisible(visible.has(t.id));
+    }
+    if (activeId === TUNNELS_TAB || modalOpen) return;
     void tick().then(() => {
-      const s = app.sessions.get(id);
-      s?.fitNow();
-      s?.focus();
+      for (const id of visible) app.sessions.get(id)?.fitNow();
+      if (!app.searchOpen) app.sessions.get(activeId)?.focus();
     });
   });
+
+  const draggedTab = $derived(app.tabDrag ? app.tabs.find((t) => t.id === app.tabDrag?.tabId) : null);
 </script>
 
-<div class="app">
-  <Sidebar />
+<div
+  class="app"
+  class:collapsed={app.sidebarCollapsed}
+  class:resizing
+  class:tab-dragging={app.tabDrag !== null}
+  style:--sidebar-w="{app.sidebarCollapsed ? 0 : app.sidebarWidth}px"
+>
+  <div class="sidebar-wrap">
+    <Sidebar />
+  </div>
+  {#if !app.sidebarCollapsed}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      onpointerdown={startResize}
+      ondblclick={() => app.setSidebarWidth(SIDEBAR_DEFAULT)}
+    ></div>
+  {/if}
 
   <main>
     <TabBar />
-    <div class="content glass" class:terminal={app.active !== TUNNELS_TAB}>
-      {#each app.tabs as t (t.id)}
-        <div
-          class="slot"
-          style:display={t.host === app.selected && app.active === t.id ? "block" : "none"}
-          use:terminalSlot={t.id}
-        >
-          {#if t.state === "reconnecting"}
-            {@const conn = app.hostConn[t.host]}
-            {#if conn?.state === "failed"}
-              <div class="conn-card failed" role="alert">
-                <div class="conn-title"><span class="dot error"></span>Can't connect to {t.host}</div>
-                {#if conn.error}<div class="conn-error mono">{conn.error}</div>{/if}
-                <div class="conn-note">Stopped after {MAX_HOST_FAILURES} retries.</div>
-                <button class="btn primary small" onclick={() => reconnect(t.host)}>
-                  <Icon name="restart" size={13} />Reconnect
-                </button>
-              </div>
-            {:else}
-              {@const left = conn?.retryAt ? Math.max(0, Math.ceil((conn.retryAt - now) / 1000)) : 0}
-              <div class="conn-card" role="status">
-                <div class="conn-title">
-                  <span class="spinner"></span>
-                  {#if left > 0}
-                    Reconnecting in {left}s
-                    <span class="conn-note">· retry {conn!.failures} of {MAX_HOST_FAILURES}</span>
-                  {:else}
-                    Reconnecting…
-                  {/if}
-                </div>
-                {#if conn?.error}<div class="conn-error mono">{conn.error}</div>{/if}
-                {#if left > 0}
-                  <button class="link" onclick={() => reconnect(t.host)}>Reconnect now</button>
-                {/if}
-              </div>
-            {/if}
-          {:else if t.state === "exited"}
-            <div class="term-exited">
-              <span>
-                {t.host === LOCAL ? "Process exited" : "Session closed"}{t.detail?.code != null ? ` with code ${t.detail.code}` : ""}
-              </span>
-              <button class="btn small" onclick={() => retry(t.id)}>
-                <Icon name="restart" size={13} />{t.host === LOCAL ? "Restart" : "Reconnect"}
-              </button>
-            </div>
-          {/if}
-        </div>
-      {/each}
-      {#if app.active === TUNNELS_TAB}
+    <div class="content glass" class:terminal={!app.tunnelsOpen}>
+      {#if app.tunnelsOpen}
         <TunnelsPanel />
+      {:else if app.currentLayout}
+        <SplitLayout node={app.currentLayout} {now} />
       {/if}
     </div>
   </main>
@@ -120,18 +113,73 @@
 {#if app.editing}
   <TunnelEditor def={app.editing} />
 {/if}
+{#if app.quickSwitchOpen}
+  <QuickSwitcher />
+{/if}
+{#if app.tabDrag && draggedTab}
+  <div class="drag-ghost" style:left="{app.tabDrag.x + 12}px" style:top="{app.tabDrag.y + 12}px">
+    <span class="dot {draggedTab.state}"></span>
+    <span>{app.tabLabel(draggedTab)}</span>
+  </div>
+{/if}
 
 <style>
   .app {
     --sidebar-w: 272px;
+    position: relative;
     display: grid;
     grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
     gap: 10px;
     height: 100%;
     padding: 10px;
-    transition: grid-template-columns 0.25s cubic-bezier(0.3, 1, 0.4, 1);
+    transition: grid-template-columns 0.22s cubic-bezier(0.3, 1, 0.4, 1);
   }
-
+  .app.collapsed {
+    gap: 0;
+  }
+  .app.resizing {
+    transition: none;
+    cursor: col-resize;
+    user-select: none;
+  }
+  .app.tab-dragging {
+    cursor: grabbing;
+    user-select: none;
+  }
+  .sidebar-wrap {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  .sidebar-wrap > :global(.sidebar) {
+    flex: 1;
+    min-width: 0;
+  }
+  .resizer {
+    position: absolute;
+    top: 10px;
+    bottom: 10px;
+    left: calc(10px + var(--sidebar-w));
+    width: 10px;
+    z-index: 4;
+    cursor: col-resize;
+  }
+  .resizer::after {
+    content: "";
+    position: absolute;
+    top: 24px;
+    bottom: 24px;
+    left: 4px;
+    width: 2px;
+    border-radius: 1px;
+    background: transparent;
+    transition: background 0.15s;
+  }
+  .resizer:hover::after,
+  .app.resizing .resizer::after {
+    background: var(--accent);
+  }
 
   main {
     display: flex;
@@ -150,107 +198,26 @@
   .content.terminal {
     background: var(--term-bg);
   }
-  .slot {
-    position: absolute;
-    inset: 0;
-  }
-  .conn-card {
-    position: absolute;
-    z-index: 5;
-    top: 12px;
-    right: 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
-    max-width: min(460px, calc(100% - 32px));
-    padding: 10px 12px;
-    border-radius: 12px;
+  .drag-ghost {
+    position: fixed;
+    z-index: 90;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 220px;
+    padding: 5px 11px;
+    border-radius: 10px;
     background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
     border: 1px solid var(--glass-border);
-    box-shadow: var(--shadow);
+    box-shadow: var(--shadow-lg);
     color: var(--text);
     font-size: 12.5px;
-  }
-  .conn-card.failed {
-    top: 50%;
-    left: 50%;
-    right: auto;
-    transform: translate(-50%, -50%);
-    align-items: center;
-    text-align: center;
-    gap: 8px;
-    padding: 18px 22px;
-    border-radius: 16px;
-    box-shadow: var(--shadow-lg);
-  }
-  .conn-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 600;
-  }
-  .failed .conn-title {
-    font-size: 14px;
-  }
-  .conn-error {
-    color: var(--red);
-    font-size: 11.5px;
-    overflow-wrap: anywhere;
-    user-select: text;
-    -webkit-user-select: text;
-  }
-  .conn-note {
-    color: var(--text-3);
-    font-weight: 400;
-  }
-  .conn-card .link {
-    margin-left: -6px;
-  }
-  .spinner {
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    border: 1.5px solid var(--line);
-    border-top-color: var(--orange);
-    animation: spin 0.9s linear infinite;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  .link {
-    padding: 2px 6px;
-    border-radius: 6px;
-    color: var(--accent);
-    font-weight: 550;
-  }
-  .link:hover {
-    background: var(--accent-soft);
-  }
-  .term-exited {
-    position: absolute;
-    z-index: 5;
-    left: 50%;
-    bottom: 14px;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 6px 6px 14px;
-    border-radius: 12px;
-    background: var(--glass-strong);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--shadow);
-    color: var(--text-2);
-    font-size: 12.5px;
+    font-weight: 560;
     white-space: nowrap;
-  }
-  .btn.small {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12.5px;
-    gap: 5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
   }
 </style>

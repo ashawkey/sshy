@@ -244,9 +244,14 @@
 
     <h3>
       <span>{groups.connected.length ? "Other hosts" : "SSH hosts"}</span>
-      <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
-        <Icon name="refresh" size={13} />
-      </button>
+      <span class="h-actions">
+        <button class="icon-btn sm" onclick={() => app.openSshConfig()} title="Open ~/.ssh/config">
+          <Icon name="edit" size={13} />
+        </button>
+        <button class="icon-btn sm" class:spin={refreshing} onclick={refresh} title="Reload ~/.ssh/config">
+          <Icon name="refresh" size={13} />
+        </button>
+      </span>
     </h3>
     {@render section("hosts")}
     {#if !app.allHosts.length}
@@ -257,6 +262,9 @@
   <div class="foot">
     <button class="icon-btn sm" onclick={() => app.cycleTheme()} title={themeLabel}>
       <Icon name={themeIcon} size={15} />
+    </button>
+    <button class="icon-btn sm" onclick={() => app.toggleSidebar()} title="Hide sidebar">
+      <Icon name="sidebar" size={15} />
     </button>
   </div>
 </aside>
@@ -333,6 +341,11 @@
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+  .h-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
   }
 
   .spin :global(svg) {
@@ -480,6 +493,7 @@
   .foot {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 4px;
     padding: 8px 8px 8px 10px;
     border-top: 1px solid var(--line);
