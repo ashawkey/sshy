@@ -1,26 +1,33 @@
 /**
- * Pure binary-tree layout engine for VS Code–style tab groups.
- *
- * Each host workspace is a tree of `TabGroup` leaves connected by horizontal
- * (`h`) or vertical (`v`) splits. Every terminal stays a plain tab id — no
- * extra pane layer is needed.
+ * Split layout of one tab: a binary tree whose leaves are terminals (panes).
+ * `h` splits put their children side by side, `v` splits stack them.
  */
 
 export type SplitDir = "h" | "v";
-export type DropZone = "center" | "left" | "right" | "top" | "bottom";
+export type DropZone = "left" | "right" | "top" | "bottom";
 export type NavDir = "left" | "right" | "up" | "down";
 
-export interface TabGroup {
-  id: string;
-  tabIds: string[];
-  activeTabId: string;
-}
-
 export type LayoutNode =
-  | { type: "group"; groupId: string }
+  | { type: "pane"; id: string }
   | { type: "split"; dir: SplitDir; ratio: number; a: LayoutNode; b: LayoutNode };
 
 export type TreePath = ("a" | "b")[];
+
+/** A rectangle in fractions (0..1) of the tab's area. */
+export interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** A split's divider: the split's own area, its direction and ratio. */
+export interface Divider {
+  path: TreePath;
+  dir: SplitDir;
+  ratio: number;
+  rect: Rect;
+}
 
 export const MIN_RATIO = 0.15;
 export const MAX_RATIO = 0.85;
@@ -30,340 +37,229 @@ export function clampRatio(r: number): number {
   return Math.max(MIN_RATIO, Math.min(MAX_RATIO, r));
 }
 
-export function listGroupIds(node: LayoutNode | null | undefined): string[] {
-  if (!node) return [];
-  if (node.type === "group") return [node.groupId];
-  return [...listGroupIds(node.a), ...listGroupIds(node.b)];
+export function listPanes(node: LayoutNode): string[] {
+  return node.type === "pane" ? [node.id] : [...listPanes(node.a), ...listPanes(node.b)];
 }
 
-export function findGroupOfTab(groups: Record<string, TabGroup>, tabId: string): string | null {
-  for (const g of Object.values(groups)) {
-    if (g.tabIds.includes(tabId)) return g.id;
+/** Remove a pane, promoting its sibling. Returns null when nothing is left. */
+export function removePane(node: LayoutNode, id: string): LayoutNode | null {
+  if (node.type === "pane") return node.id === id ? null : node;
+  const a = removePane(node.a, id);
+  const b = removePane(node.b, id);
+  if (!a || !b) return a ?? b;
+  return a === node.a && b === node.b ? node : { ...node, a, b };
+}
+
+/** Put `node` next to pane `target`, on the `zone` side. */
+export function insertBeside(layout: LayoutNode, target: string, node: LayoutNode, zone: DropZone): LayoutNode {
+  if (layout.type === "pane") {
+    if (layout.id !== target) return layout;
+    const dir: SplitDir = zone === "left" || zone === "right" ? "h" : "v";
+    const first = zone === "left" || zone === "top";
+    return { type: "split", dir, ratio: 0.5, a: first ? node : layout, b: first ? layout : node };
   }
-  return null;
+  const a = insertBeside(layout.a, target, node, zone);
+  const b = insertBeside(layout.b, target, node, zone);
+  return a === layout.a && b === layout.b ? layout : { ...layout, a, b };
 }
 
-/** Remove a group leaf from the tree, promoting its sibling. Returns null if empty. */
-export function pruneGroup(node: LayoutNode, groupId: string): LayoutNode | null {
-  if (node.type === "group") {
-    return node.groupId === groupId ? null : node;
-  }
-  const a = pruneGroup(node.a, groupId);
-  const b = pruneGroup(node.b, groupId);
-  if (!a && !b) return null;
-  if (!a) return b;
-  if (!b) return a;
-  if (a === node.a && b === node.b) return node;
-  return { ...node, a, b };
-}
-
-/** Replace a specific group leaf with another subtree. */
-export function replaceGroup(node: LayoutNode, targetGroupId: string, replacement: LayoutNode): LayoutNode {
-  if (node.type === "group") {
-    return node.groupId === targetGroupId ? replacement : node;
-  }
-  const a = replaceGroup(node.a, targetGroupId, replacement);
-  const b = replaceGroup(node.b, targetGroupId, replacement);
-  if (a === node.a && b === node.b) return node;
-  return { ...node, a, b };
-}
-
-/** Update the split ratio at `path`. */
+/** Update the ratio of the split at `path`. */
 export function setSplitRatio(node: LayoutNode, path: TreePath, ratio: number): LayoutNode {
   if (node.type !== "split") return node;
-  if (path.length === 0) {
-    return { ...node, ratio: clampRatio(ratio) };
-  }
+  if (path.length === 0) return { ...node, ratio: clampRatio(ratio) };
   const [head, ...rest] = path;
-  if (head === "a") {
-    const a = setSplitRatio(node.a, rest, ratio);
-    return a === node.a ? node : { ...node, a };
-  }
-  const b = setSplitRatio(node.b, rest, ratio);
-  return b === node.b ? node : { ...node, b };
+  const child = setSplitRatio(node[head], rest, ratio);
+  return child === node[head] ? node : { ...node, [head]: child };
 }
 
-/** Split `targetGroupId` to create a new sibling group containing `newTabId`. */
-export function splitGroupWithNewTab(
-  layout: LayoutNode,
-  groups: Record<string, TabGroup>,
-  targetGroupId: string,
-  newGroupId: string,
-  newTabId: string,
-  dir: SplitDir,
-): { layout: LayoutNode; groups: Record<string, TabGroup> } {
-  const nextGroups: Record<string, TabGroup> = {
-    ...groups,
-    [newGroupId]: { id: newGroupId, tabIds: [newTabId], activeTabId: newTabId },
+function halves(node: Extract<LayoutNode, { type: "split" }>, r: Rect): [Rect, Rect] {
+  if (node.dir === "h") {
+    const w = r.w * node.ratio;
+    return [
+      { x: r.x, y: r.y, w, h: r.h },
+      { x: r.x + w, y: r.y, w: r.w - w, h: r.h },
+    ];
+  }
+  const h = r.h * node.ratio;
+  return [
+    { x: r.x, y: r.y, w: r.w, h },
+    { x: r.x, y: r.y + h, w: r.w, h: r.h - h },
+  ];
+}
+
+const FULL: Rect = { x: 0, y: 0, w: 1, h: 1 };
+
+/** Where each pane sits. */
+export function paneRects(layout: LayoutNode): Map<string, Rect> {
+  const out = new Map<string, Rect>();
+  const walk = (node: LayoutNode, r: Rect) => {
+    if (node.type === "pane") {
+      out.set(node.id, r);
+      return;
+    }
+    const [a, b] = halves(node, r);
+    walk(node.a, a);
+    walk(node.b, b);
   };
-  const nextLayout = replaceGroup(layout, targetGroupId, {
-    type: "split",
-    dir,
-    ratio: 0.5,
-    a: { type: "group", groupId: targetGroupId },
-    b: { type: "group", groupId: newGroupId },
-  });
-  return { layout: nextLayout, groups: nextGroups };
+  walk(layout, FULL);
+  return out;
+}
+
+/** Every split's divider, outermost first. */
+export function dividers(layout: LayoutNode): Divider[] {
+  const out: Divider[] = [];
+  const walk = (node: LayoutNode, r: Rect, path: TreePath) => {
+    if (node.type === "pane") return;
+    out.push({ path, dir: node.dir, ratio: node.ratio, rect: r });
+    const [a, b] = halves(node, r);
+    walk(node.a, a, [...path, "a"]);
+    walk(node.b, b, [...path, "b"]);
+  };
+  walk(layout, FULL, []);
+  return out;
+}
+
+/** The pane geometrically next to `id` in direction `dir`, for keyboard navigation. */
+export function findNeighbor(layout: LayoutNode, id: string, dir: NavDir): string | null {
+  const rects = paneRects(layout);
+  const cur = rects.get(id);
+  if (!cur) return null;
+  const cx = cur.x + cur.w / 2;
+  const cy = cur.y + cur.h / 2;
+  const eps = 1e-4;
+  let best: string | null = null;
+  let bestScore = Infinity;
+
+  for (const [other, r] of rects) {
+    if (other === id) continue;
+    let gap: number;
+    let overlap: number;
+    let offset: number;
+    if (dir === "left" || dir === "right") {
+      if (dir === "left" ? r.x + r.w > cur.x + eps : r.x < cur.x + cur.w - eps) continue;
+      gap = dir === "left" ? cur.x - (r.x + r.w) : r.x - (cur.x + cur.w);
+      overlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
+      offset = Math.abs(cy - (r.y + r.h / 2));
+    } else {
+      if (dir === "up" ? r.y + r.h > cur.y + eps : r.y < cur.y + cur.h - eps) continue;
+      gap = dir === "up" ? cur.y - (r.y + r.h) : r.y - (cur.y + cur.h);
+      overlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
+      offset = Math.abs(cx - (r.x + r.w / 2));
+    }
+    const score = gap * 100 + (overlap > eps ? 0 : 10) + offset;
+    if (score < bestScore) {
+      bestScore = score;
+      best = other;
+    }
+  }
+  return best;
+}
+
+/** Id of the pinned persistent-commands tab. */
+export const TUNNELS_TAB = "@tunnels";
+
+export interface SavedTerm {
+  id: string;
+  host: string;
+  title: string;
+  workdir?: string;
+}
+
+export interface SavedTab {
+  id: string;
+  host: string;
+  layout: LayoutNode;
+  /** The focused pane. */
+  focus: string;
+}
+
+/** session.json as written by any version; fields of older ones are optional. */
+export interface StoredSession {
+  selected?: string;
+  terms?: SavedTerm[];
+  /** Tabs; before split panes (no `terms`) the terminals, one per tab. */
+  tabs?: unknown[];
+  /** Active tab per host: a tab id, or TUNNELS_TAB. */
+  activeByHost?: Record<string, string>;
+  /** v0.1.7 tab groups, read only to find the active terminal. */
+  groups?: Record<string, { activeTabId?: string }>;
+  activeGroupByHost?: Record<string, string>;
+  tunnelsOpen?: boolean;
 }
 
 /**
- * Move a tab via drag-and-drop:
- * - `zone === "center"`: reorder inside the same group or merge into `targetGroupId`
- * - `zone === "left" | "right" | "top" | "bottom"`: split `targetGroupId` in that direction
- * Empty source groups are pruned automatically.
+ * Terminals, tabs and active tabs from a saved session, checked against each
+ * other. Sessions from before split panes become one tab per terminal (with
+ * the terminal's id), and a terminal no tab refers to gets a tab of its own.
  */
-export function moveTab(
-  layout: LayoutNode,
-  groups: Record<string, TabGroup>,
-  tabId: string,
-  fromGroupId: string,
-  targetGroupId: string,
-  zone: DropZone,
-  newGroupId: string,
-  insertIndex?: number | null,
-): { layout: LayoutNode; groups: Record<string, TabGroup>; activeGroupId: string } {
-  const src = groups[fromGroupId];
-  const dst = groups[targetGroupId];
-  if (!src || !dst || !src.tabIds.includes(tabId)) {
-    return { layout, groups, activeGroupId: targetGroupId };
-  }
+export function restoreSession(saved: StoredSession): {
+  terms: SavedTerm[];
+  tabs: SavedTab[];
+  activeByHost: Record<string, string>;
+} {
+  const legacy = !Array.isArray(saved.terms);
+  const raw = (legacy ? saved.tabs : saved.terms) ?? [];
+  const terms = (raw as SavedTerm[]).filter((t) => typeof t?.id === "string" && typeof t?.host === "string");
+  const hostOf = new Map(terms.map((t) => [t.id, t.host]));
+  const used = new Set<string>();
+  const tabs: SavedTab[] = [];
 
-  // Splitting a 1-tab group against itself is a no-op.
-  if (zone !== "center" && fromGroupId === targetGroupId && src.tabIds.length <= 1) {
-    return { layout, groups, activeGroupId: fromGroupId };
-  }
-
-  // Reorder within the same group.
-  if (zone === "center" && fromGroupId === targetGroupId) {
-    const fromIdx = src.tabIds.indexOf(tabId);
-    const list = src.tabIds.filter((id) => id !== tabId);
-    const rawIdx = insertIndex == null ? list.length : insertIndex > fromIdx ? insertIndex - 1 : insertIndex;
-    const idx = Math.max(0, Math.min(list.length, rawIdx));
-    list.splice(idx, 0, tabId);
-    return {
-      layout,
-      groups: { ...groups, [fromGroupId]: { ...src, tabIds: list, activeTabId: tabId } },
-      activeGroupId: fromGroupId,
-    };
-  }
-
-  // Remove tab from source group.
-  const nextGroups: Record<string, TabGroup> = { ...groups };
-  const srcIdx = src.tabIds.indexOf(tabId);
-  const srcRest = src.tabIds.filter((id) => id !== tabId);
-  let nextLayout = layout;
-
-  if (srcRest.length === 0) {
-    delete nextGroups[fromGroupId];
-    const pruned = pruneGroup(nextLayout, fromGroupId);
-    if (pruned) nextLayout = pruned;
-  } else {
-    const nextActive =
-      src.activeTabId === tabId ? (srcRest[srcIdx] ?? srcRest[srcIdx - 1] ?? srcRest[0]) : src.activeTabId;
-    nextGroups[fromGroupId] = { ...src, tabIds: srcRest, activeTabId: nextActive };
-  }
-
-  // Merge into target group.
-  if (zone === "center") {
-    const curDst = nextGroups[targetGroupId];
-    const list = [...curDst.tabIds];
-    const idx = insertIndex == null ? list.length : Math.max(0, Math.min(list.length, insertIndex));
-    list.splice(idx, 0, tabId);
-    nextGroups[targetGroupId] = { ...curDst, tabIds: list, activeTabId: tabId };
-    return { layout: nextLayout, groups: nextGroups, activeGroupId: targetGroupId };
-  }
-
-  // Split target group into a new group.
-  nextGroups[newGroupId] = { id: newGroupId, tabIds: [tabId], activeTabId: tabId };
-  const dir: SplitDir = zone === "left" || zone === "right" ? "h" : "v";
-  const newLeaf: LayoutNode = { type: "group", groupId: newGroupId };
-  const targetLeaf: LayoutNode = { type: "group", groupId: targetGroupId };
-  const splitNode: LayoutNode =
-    zone === "left" || zone === "top"
-      ? { type: "split", dir, ratio: 0.5, a: newLeaf, b: targetLeaf }
-      : { type: "split", dir, ratio: 0.5, a: targetLeaf, b: newLeaf };
-
-  nextLayout = replaceGroup(nextLayout, targetGroupId, splitNode);
-  return { layout: nextLayout, groups: nextGroups, activeGroupId: newGroupId };
-}
-
-/** Remove a closed tab from the host's layout, pruning its group if it becomes empty. */
-export function removeTabFromLayout(
-  layout: LayoutNode,
-  groups: Record<string, TabGroup>,
-  tabId: string,
-): { layout: LayoutNode | null; groups: Record<string, TabGroup>; nextActiveGroupId: string | null } {
-  const gid = findGroupOfTab(groups, tabId);
-  if (!gid) {
-    const ids = listGroupIds(layout);
-    return { layout, groups, nextActiveGroupId: ids[0] ?? null };
-  }
-  const g = groups[gid];
-  const idx = g.tabIds.indexOf(tabId);
-  const rest = g.tabIds.filter((id) => id !== tabId);
-  const nextGroups = { ...groups };
-
-  if (rest.length > 0) {
-    const nextActive = g.activeTabId === tabId ? (rest[idx] ?? rest[idx - 1] ?? rest[0]) : g.activeTabId;
-    nextGroups[gid] = { ...g, tabIds: rest, activeTabId: nextActive };
-    return { layout, groups: nextGroups, nextActiveGroupId: gid };
-  }
-
-  delete nextGroups[gid];
-  const nextLayout = pruneGroup(layout, gid);
-  const remaining = listGroupIds(nextLayout);
-  return { layout: nextLayout, groups: nextGroups, nextActiveGroupId: remaining[0] ?? null };
-}
-
-interface Rect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-function collectRects(node: LayoutNode, rect: Rect, out: Map<string, Rect>) {
-  if (node.type === "group") {
-    out.set(node.groupId, rect);
-    return;
-  }
-  if (node.dir === "h") {
-    const aw = rect.w * node.ratio;
-    collectRects(node.a, { x: rect.x, y: rect.y, w: aw, h: rect.h }, out);
-    collectRects(node.b, { x: rect.x + aw, y: rect.y, w: rect.w - aw, h: rect.h }, out);
-  } else {
-    const ah = rect.h * node.ratio;
-    collectRects(node.a, { x: rect.x, y: rect.y, w: rect.w, h: ah }, out);
-    collectRects(node.b, { x: rect.x, y: rect.y + ah, w: rect.w, h: rect.h - ah }, out);
-  }
-}
-
-/** Find the geometrically adjacent group in `dir` for keyboard navigation. */
-export function findGroupNeighbor(layout: LayoutNode, groupId: string, dir: NavDir): string | null {
-  const rects = new Map<string, Rect>();
-  collectRects(layout, { x: 0, y: 0, w: 1, h: 1 }, rects);
-  const cur = rects.get(groupId);
-  if (!cur) return null;
-
-  const cx = cur.x + cur.w / 2;
-  const cy = cur.y + cur.h / 2;
-  let bestId: string | null = null;
-  let bestScore = Infinity;
-
-  for (const [id, r] of rects) {
-    if (id === groupId) continue;
-    const rx = r.x + r.w / 2;
-    const ry = r.y + r.h / 2;
-    const eps = 1e-4;
-    let primary = 0;
-    let crossOverlap = 0;
-    let crossDist = 0;
-
-    if (dir === "left") {
-      if (r.x + r.w > cur.x + eps) continue;
-      primary = cur.x - (r.x + r.w);
-      crossOverlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
-      crossDist = Math.abs(cy - ry);
-    } else if (dir === "right") {
-      if (r.x < cur.x + cur.w - eps) continue;
-      primary = r.x - (cur.x + cur.w);
-      crossOverlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
-      crossDist = Math.abs(cy - ry);
-    } else if (dir === "up") {
-      if (r.y + r.h > cur.y + eps) continue;
-      primary = cur.y - (r.y + r.h);
-      crossOverlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
-      crossDist = Math.abs(cx - rx);
-    } else {
-      if (r.y < cur.y + cur.h - eps) continue;
-      primary = r.y - (cur.y + cur.h);
-      crossOverlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
-      crossDist = Math.abs(cx - rx);
-    }
-
-    const penalty = crossOverlap > eps ? 0 : 10;
-    const score = primary * 100 + penalty + crossDist;
-    if (score < bestScore) {
-      bestScore = score;
-      bestId = id;
+  if (!legacy) {
+    for (const t of (saved.tabs ?? []) as Partial<SavedTab>[]) {
+      if (typeof t?.id !== "string" || typeof t.host !== "string") continue;
+      const layout = normalizeLayout(t.layout, (id) => {
+        if (hostOf.get(id) !== t.host || used.has(id)) return false;
+        used.add(id);
+        return true;
+      });
+      if (!layout) continue;
+      const panes = listPanes(layout);
+      tabs.push({ id: t.id, host: t.host, layout, focus: panes.includes(t.focus!) ? t.focus! : panes[0] });
     }
   }
-  return bestId;
+  for (const t of terms) {
+    if (!used.has(t.id)) tabs.push({ id: t.id, host: t.host, layout: { type: "pane", id: t.id }, focus: t.id });
+  }
+
+  const activeByHost: Record<string, string> = {};
+  for (const host of new Set(tabs.map((t) => t.host))) {
+    const groupId = saved.activeGroupByHost?.[host];
+    const want =
+      saved.activeByHost?.[host] ??
+      (saved.tunnelsOpen && host === saved.selected
+        ? TUNNELS_TAB
+        : groupId
+          ? saved.groups?.[groupId]?.activeTabId
+          : undefined);
+    const ok = want === TUNNELS_TAB || tabs.some((t) => t.id === want && t.host === host);
+    activeByHost[host] = ok ? want! : tabs.find((t) => t.host === host)!.id;
+  }
+  return { terms, tabs, activeByHost };
 }
 
-/** Determine the VS Code–style drop zone for a pointer inside a group rect. */
+/** The edge of `rect` nearest to the pointer: where a dropped tab goes. */
 export function detectDropZone(
   rect: { left: number; top: number; width: number; height: number },
   clientX: number,
   clientY: number,
 ): DropZone {
-  if (rect.width <= 0 || rect.height <= 0) return "center";
-  const rx = (clientX - rect.left) / rect.width;
-  const ry = (clientY - rect.top) / rect.height;
-  const edge = 0.25;
-  const dLeft = rx;
-  const dRight = 1 - rx;
-  const dTop = ry;
-  const dBottom = 1 - ry;
-  const minEdge = Math.min(dLeft, dRight, dTop, dBottom);
-  if (minEdge > edge) return "center";
-  if (minEdge === dLeft) return "left";
-  if (minEdge === dRight) return "right";
-  if (minEdge === dTop) return "top";
-  return "bottom";
+  const rx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+  const ry = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+  const d = { left: rx, right: 1 - rx, top: ry, bottom: 1 - ry };
+  return (Object.keys(d) as DropZone[]).reduce((a, b) => (d[b] < d[a] ? b : a));
 }
 
 /**
- * Reconcile saved layout/groups for a host against its actual tab ids.
- * Also migrates legacy layouts (where no `layoutByHost` existed).
+ * Validate a layout read from disk. Panes for which `keep` is false are
+ * dropped (their sibling takes the space); null when no pane is left.
  */
-export function normalizeHostLayout(
-  hostTabIds: string[],
-  savedLayout: LayoutNode | undefined,
-  savedGroups: Record<string, TabGroup> | undefined,
-  fallbackActiveTabId: string | undefined,
-  makeGroupId: () => string,
-): { layout: LayoutNode; groups: Record<string, TabGroup> } | null {
-  if (hostTabIds.length === 0) return null;
-  const validSet = new Set(hostTabIds);
-  const seen = new Set<string>();
-  const outGroups: Record<string, TabGroup> = {};
-
-  function cleanNode(node: LayoutNode): LayoutNode | null {
-    if (node.type === "group") {
-      const raw = savedGroups?.[node.groupId];
-      if (!raw || !Array.isArray(raw.tabIds)) return null;
-      const tabIds = raw.tabIds.filter((id) => validSet.has(id) && !seen.has(id));
-      for (const id of tabIds) seen.add(id);
-      if (tabIds.length === 0) return null;
-      const activeTabId = tabIds.includes(raw.activeTabId) ? raw.activeTabId : tabIds[0];
-      outGroups[node.groupId] = { id: node.groupId, tabIds, activeTabId };
-      return { type: "group", groupId: node.groupId };
-    }
-    const a = cleanNode(node.a);
-    const b = cleanNode(node.b);
-    if (!a && !b) return null;
-    if (!a) return b;
-    if (!b) return a;
-    return { type: "split", dir: node.dir === "v" ? "v" : "h", ratio: clampRatio(node.ratio), a, b };
-  }
-
-  let layout = savedLayout ? cleanNode(savedLayout) : null;
-  const missing = hostTabIds.filter((id) => !seen.has(id));
-
-  if (!layout) {
-    const gid = makeGroupId();
-    const activeTabId =
-      fallbackActiveTabId && validSet.has(fallbackActiveTabId) ? fallbackActiveTabId : hostTabIds[0];
-    outGroups[gid] = { id: gid, tabIds: [...hostTabIds], activeTabId };
-    layout = { type: "group", groupId: gid };
-  } else if (missing.length > 0) {
-    const firstId = listGroupIds(layout)[0];
-    outGroups[firstId] = {
-      ...outGroups[firstId],
-      tabIds: [...outGroups[firstId].tabIds, ...missing],
-    };
-  }
-
-  return { layout, groups: outGroups };
+export function normalizeLayout(node: unknown, keep: (id: string) => boolean): LayoutNode | null {
+  if (!node || typeof node !== "object") return null;
+  const n = node as Record<string, unknown>;
+  if (n.type === "pane") return typeof n.id === "string" && keep(n.id) ? { type: "pane", id: n.id } : null;
+  if (n.type !== "split") return null;
+  const a = normalizeLayout(n.a, keep);
+  const b = normalizeLayout(n.b, keep);
+  if (!a || !b) return a ?? b;
+  return { type: "split", dir: n.dir === "v" ? "v" : "h", ratio: clampRatio(Number(n.ratio)), a, b };
 }

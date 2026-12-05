@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { app, TUNNELS_TAB } from "../lib/app.svelte";
+  import { app } from "../lib/app.svelte";
   import Icon from "./Icon.svelte";
 
   let query = $state("");
@@ -10,7 +10,7 @@
   let resultCount = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
 
-  const session = $derived(app.active !== TUNNELS_TAB ? app.sessions.get(app.active) : undefined);
+  const session = $derived(app.focused ? app.sessions.get(app.focused) : undefined);
 
   // Focus & select when opened.
   $effect(() => {

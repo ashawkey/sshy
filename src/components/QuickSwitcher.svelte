@@ -34,7 +34,7 @@
         label: app.tabLabel(t),
         sub: hostName,
         icon: t.host === LOCAL ? "terminal" : "server",
-        dot: t.state,
+        dot: app.tabState(t),
         run: () => {
           app.selected = t.host;
           app.activate(t.id);

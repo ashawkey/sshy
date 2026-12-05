@@ -109,7 +109,16 @@ sleep, it is restarted after it again. Chains work; circular dependencies are re
 
 Each tunnel shows its state (running, connecting, waiting, retrying with a countdown, stopped), ssh's last
 error and a log. Running local forwards get an **Open in browser** button. While a tunnel's switch is on, sshy restarts it
-whenever it exits, restarts it right after the system wakes up, and starts it again with the app.
+whenever it exits (after 1, 5 and 10 seconds), restarts it right after the system wakes up, and starts it again
+with the app. If the third retry fails too, it stops with the error and waits for you to press **Restart**.
+
+### Alerts
+
+When a persistent command gives up, or a host's terminals stop reconnecting, sshy marks its app icon with the
+number of problems: a red badge on the Dock icon on macOS, a red dot on the taskbar button on Windows, and a
+count on the launcher icon on Linux docks that support it. If sshy isn't in front at that moment, it also asks
+for attention — the Dock icon bounces once on macOS, the taskbar button flashes on Windows, and the window is
+marked urgent on Linux. The mark goes away once the problem is fixed.
 
 ### Reconnecting
 
@@ -136,9 +145,13 @@ shell).
 | Action | Keys |
 |---|---|
 | New terminal tab | `Mod+T` |
-| Close tab | `Mod+W` |
+| Split right / split down | `⌘D` / `⇧⌘D` (macOS), `Ctrl+Shift+D` / `Ctrl+Shift+E` |
+| Move between split panes | `Mod+Alt+←/→/↑/↓` |
+| Close pane (the tab with its last pane) | `Mod+W` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
 | Jump to tab (1 = Persistent commands, 9 = last) | `Mod+1` … `Mod+9` |
+| Find in terminal | `Mod+F` |
+| Quick switcher (tabs, hosts, persistent commands) | `Mod+K` |
 | Larger / smaller / default font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`⌘` on macOS) |
 | Copy / paste (Windows, Linux) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Copy / paste (macOS) | `⌘C` / `⌘V` |
@@ -149,6 +162,9 @@ shell).
 | Reorder hosts | drag, or `Alt+↑` / `Alt+↓` |
 
 Programs in the terminal (tmux, vim, …) can copy to your clipboard with OSC 52, and links open in your browser.
+
+A tab can hold several terminals side by side: split it with the buttons at the right of the tab bar, drag a
+divider to resize, or drag another tab onto an edge of a pane to move it into the split.
 
 ## Where sshy keeps its data
 
@@ -161,7 +177,7 @@ sshy never modifies `~/.ssh/config`. To start fresh, quit sshy and delete these 
 
 ## Troubleshooting
 
-**A tunnel keeps retrying with `Permission denied`.** Tunnels run non-interactively (`BatchMode=yes`), so
+**A tunnel fails with `Permission denied`.** Tunnels run non-interactively (`BatchMode=yes`), so
 password logins and passphrase prompts can't work there. Load your key into the agent with `ssh-add` (on macOS,
 `ssh-add --apple-use-keychain` plus `UseKeychain yes` in your ssh config), or use a key without a passphrase.
 

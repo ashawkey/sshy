@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { app, matchShortcut, SIDEBAR_DEFAULT, TUNNELS_TAB } from "./lib/app.svelte";
+  import { app, matchShortcut, SIDEBAR_DEFAULT } from "./lib/app.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import TabBar from "./components/TabBar.svelte";
   import TunnelsPanel from "./components/TunnelsPanel.svelte";
   import TunnelEditor from "./components/TunnelEditor.svelte";
   import QuickSwitcher from "./components/QuickSwitcher.svelte";
-  import SplitLayout from "./components/SplitLayout.svelte";
+  import Panes from "./components/Panes.svelte";
 
   onMount(() => {
     void app.init();
@@ -58,18 +58,18 @@
     window.addEventListener("pointercancel", onUp);
   }
 
-  // Keep WebGL only on the visible terminals (one per split group), and focus the active one.
+  // Keep WebGL only on the terminals on screen, and focus the active pane.
   $effect(() => {
-    const visible = app.visibleTabIds;
-    const activeId = app.active;
+    const visible = app.visible;
+    const focused = app.focused;
     const modalOpen = Boolean(app.editing || app.quickSwitchOpen);
-    for (const t of app.tabs) {
+    for (const t of app.terms) {
       app.sessions.get(t.id)?.setVisible(visible.has(t.id));
     }
-    if (activeId === TUNNELS_TAB || modalOpen) return;
+    if (!focused || modalOpen) return;
     void tick().then(() => {
       for (const id of visible) app.sessions.get(id)?.fitNow();
-      if (!app.searchOpen) app.sessions.get(activeId)?.focus();
+      if (!app.searchOpen) app.sessions.get(focused)?.focus();
     });
   });
 
@@ -100,11 +100,10 @@
 
   <main>
     <TabBar />
-    <div class="content glass" class:terminal={!app.tunnelsOpen}>
-      {#if app.tunnelsOpen}
+    <div class="content glass" class:terminal={app.activeTab !== null}>
+      <Panes {now} />
+      {#if !app.activeTab}
         <TunnelsPanel />
-      {:else if app.currentLayout}
-        <SplitLayout node={app.currentLayout} {now} />
       {/if}
     </div>
   </main>
@@ -118,7 +117,7 @@
 {/if}
 {#if app.tabDrag && draggedTab}
   <div class="drag-ghost" style:left="{app.tabDrag.x + 12}px" style:top="{app.tabDrag.y + 12}px">
-    <span class="dot {draggedTab.state}"></span>
+    <span class="dot {app.tabState(draggedTab)}"></span>
     <span>{app.tabLabel(draggedTab)}</span>
   </div>
 {/if}
@@ -196,6 +195,7 @@
   }
   /* Terminals sit on a solid, theme-matched surface for crisp text. */
   .content.terminal {
+    display: flex;
     background: var(--term-bg);
   }
   .drag-ghost {

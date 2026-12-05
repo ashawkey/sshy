@@ -22,15 +22,18 @@ src/                        Svelte 5 frontend
   main.ts                   entry: applies theme + platform attribute before first paint
   App.svelte                layout, terminal slots, connection/exit overlays, global shortcuts
   app.css                   design tokens (light/dark), glass surfaces, shared controls
-  components/               Sidebar, TabBar, TunnelsPanel, TunnelEditor, Icon
+  components/               Sidebar, TabBar + TabStrip, Panes, TunnelsPanel, TunnelEditor, SearchBar,
+                            QuickSwitcher, Icon
   lib/api.ts                typed wrappers for every Tauri command
-  lib/app.svelte.ts         app state (runes): tabs, hosts, tunnels, layout persistence, host reconnects
+  lib/app.svelte.ts         app state (runes): tabs, panes, hosts, tunnels, layout persistence, host reconnects
+  lib/layout.ts             split trees of a tab (panes, geometry, drop zones) and session restore
   lib/terminal.ts           TermSession: one xterm + its pty, keys, resize, history, titles
   lib/keys.ts               key translation (macOS line editing, Shift+Enter) and OSC 52 parsing
   lib/command.ts            ssh tab titles: command / prompt / cwd heuristics
   lib/order.ts              sidebar reordering helpers
   lib/theme.ts              system/light/dark choice and change notifications
   lib/fontsize.ts           terminal font size: zoom steps, clamping, persistence
+  lib/alert.ts              app-icon alert (badge / overlay / attention) for things that gave up
 tests/                      unit tests for the pure TS modules (node --test)
 preview.html                browser harness with a mocked backend (see below)
 site/                       GitHub Pages landing page
@@ -89,8 +92,10 @@ Each enabled tunnel has a supervisor thread:
   group SIGTERM first, so e.g. `npm run dev` doesn't leave its node child behind;
 - marks it `connecting`, then `running` once its local port accepts a TCP connection (or after 3 s when there
   is no port to probe);
-- on exit records the run's last stderr line as the reason, waits with backoff (1, 2, 5, 10, 20, 30 s; reset
-  after 30 s of uptime) and respawns. It retries forever while enabled.
+- on exit records the run's last stderr line as the reason, waits with backoff (1, 5, 10 s; reset after 30 s
+  of uptime) and respawns. When the third retry fails too it gives up: state `error` with
+  "gave up after 3 retries: <reason>", until the user restarts it (Restart button, toggling it) or the system
+  wakes up (`on_resume` also restarts gave-up network tunnels).
 
 **Ordered start (`after`).** A tunnel may name another tunnel it depends on. Before every spawn the supervisor
 checks it: while the dependency is not `running` the tunnel sits in `waiting` (polling every 300 ms) instead
@@ -126,12 +131,22 @@ connecting is always `ssh <alias>`.
 ### Frontend (`src`)
 
 **State** — `lib/app.svelte.ts` exports a single `AppState` (`app`) built on Svelte 5 runes. `TermSession`
-objects (xterm instances) live in a plain `Map`, outside reactivity; reactive `TabInfo` records mirror what
-the UI needs (`state`, `title`, `proc`, `cwd`, `detail`). The local host is the key `@local`, and the pinned
-tunnels tab is `@tunnels`.
+objects (xterm instances) live in a plain `Map`, outside reactivity; reactive `TermInfo` records (`app.terms`)
+mirror what the UI needs (`state`, `title`, `proc`, `cwd`, `detail`). The local host is the key `@local`, and
+the pinned tunnels tab is `@tunnels`.
 
-**Terminal slots** — `App.svelte` renders one slot per tab and toggles `display`. The xterm element is
-created once and appended to its slot (`TermSession.attach`), so switching tabs never re-creates a terminal.
+**Tabs and split panes** — there is one top bar per host: the pinned persistent-commands tab, then the host's
+tabs (`app.tabs`, in bar order; `activeByHost` holds the active one). A tab is a split tree (`lib/layout.ts`)
+whose leaves are terminals, plus the `focus`ed pane, which has the keyboard and names the tab. Splitting
+(`splitTab`, ⌘D / ⇧⌘D, Ctrl+Shift+D / E) puts a new shell beside the focused pane, in its directory. `Mod+W`
+closes the focused pane and the tab with its last one; the tab's × closes all its panes. Dragging a tab
+along the bar reorders it; dropping it on an edge of a pane of the active tab moves its panes into that tab
+(`mergeTab`). Panes have no strip of their own.
+
+**Terminal slots** — `Panes.svelte` renders one absolutely positioned slot per terminal (all hosts) and
+places the active tab's panes using `paneRects`; the rest are `display: none`. Dividers are drawn from
+`dividers`. The xterm element is created once and appended to its slot (`TermSession.attach`), so switching
+tabs or re-splitting never re-creates a terminal. Only visible terminals hold a WebGL context.
 
 **`TermSession`** (`lib/terminal.ts`), aligned with ene/web's terminal:
 
@@ -179,9 +194,19 @@ hold, so other groups keep their positions. Dragging uses pointer events (4 px t
 gap computed from row midpoints, Escape cancels, the click that ends a drag is swallowed), not HTML5 drag and
 drop, which desktop webviews handle inconsistently. `Alt+↑/↓` reorders from the keyboard.
 
-**Persistence** — `store/session.json` holds the layout (selected host, `hostOrder`, tabs with their last
-`workdir` — the local shell's `Cwd` or the ssh prompt's `promptCwd` —, active tab per host), written 300 ms
-after changes. `store/history/<tab>.txt` holds serialized scrollback
+**App-icon alert** — `app.problems` (`problemCount` in `lib/alert.ts`) counts enabled persistent commands in
+`error` plus hosts whose reconnects are `failed`. `IconAlert` mirrors it on the app icon: macOS sets the Dock
+badge (`setBadgeCount` → badge label), Windows has no badge count so it sets a red-dot taskbar overlay
+(`setOverlayIcon`), Linux sets the launcher count where libunity is available (Ubuntu dock, some KDE/GNOME
+docks). When the count grows while the window is unfocused it also calls `requestUserAttention`: one Dock
+bounce on macOS, the orange taskbar flash until focused on Windows, the urgency hint on Linux. Focusing the
+window cancels the request. The permissions for these are in `capabilities/default.json`.
+
+**Persistence** — `store/session.json` holds the layout (selected host, `hostOrder`, `terms` with their last
+`workdir` — the local shell's `Cwd` or the ssh prompt's `promptCwd` —, `tabs` with their split trees, active
+tab per host), written 300 ms after changes. `restoreSession` also reads older files: before split panes
+`tabs` were the terminals (each becomes its own tab), and v0.1.7's tab groups only contribute the active
+terminal. `store/history/<terminal>.txt` holds serialized scrollback
 (3000 rows, no alternate buffer, no modes), written every 15 s for changed tabs and for all tabs in
 `onCloseRequested`. On startup the frontend first calls `pty_kill_all` (a webview reload would otherwise
 leave the previous page's shells running), then restores tabs and reconnects them. The theme choice is in
@@ -236,9 +261,10 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `fail=<host>` [`&failn=N`] | every ssh spawn to the host fails with exit 255 (only the first N) |
 | `echo=1` | the mock pty echoes input |
 | `history=1` | tab `t1` has saved scrollback |
+| `split=1` | `t1` and `t2` are panes of one tab |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
-| `test=keys` / `drag` / `title` / `input` / `zoom` | scripted checks that append JSON results to the DOM |
-| `report=<ms>` | dump host reconnect state and spawn timings after that time |
+| `test=keys` / `drag` / `title` / `input` / `zoom` / `split` | scripted checks that append JSON results to the DOM |
+| `report=<ms>` | dump host reconnect state, spawn timings, `app.problems` and app-icon calls after that time |
 
 Example: `google-chrome --headless=new --virtual-time-budget=100000 --dump-dom
 "http://localhost:1420/preview.html?view=term&fail=gpu-node-01&report=90000"` runs the full reconnect schedule

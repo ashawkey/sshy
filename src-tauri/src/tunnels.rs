@@ -276,7 +276,9 @@ fn kill_child(c: &mut Child) {
     let _ = c.wait();
 }
 
-const BACKOFF: [u64; 6] = [1, 2, 5, 10, 20, 30];
+/// Delays before the automatic retries (seconds); after the last one fails the
+/// tunnel goes to `error` and waits for the user (or a wake-up).
+const BACKOFF: [u64; 3] = [1, 5, 10];
 const MAX_LOG_LINES: usize = 200;
 /// Exit reason when a tunnel is restarted on purpose (system wake-up, or the
 /// tunnel it depends on went down); restarts immediately.
@@ -730,16 +732,30 @@ impl TunnelManager {
     }
 
     /// Called after the system wakes up: existing TCP connections are most
-    /// likely dead, so kill and restart every active tunnel immediately.
+    /// likely dead, so kill and restart every active tunnel immediately, and
+    /// give the ones that had given up another round.
     pub fn on_resume(&self) {
-        let mut guard = self.state.lock().unwrap();
-        let st = &mut *guard;
-        for d in st.defs.iter().filter(|d| uses_network(d)) {
-            if let Some(r) = st.rt.get_mut(&d.id) {
-                if r.status.state != "stopped" && r.status.state != "error" {
-                    r.kick = true;
+        let failed: Vec<String> = {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            let mut failed = Vec::new();
+            for d in st.defs.iter().filter(|d| uses_network(d)) {
+                if let Some(r) = st.rt.get_mut(&d.id) {
+                    match r.status.state {
+                        "stopped" => {}
+                        "error" => {
+                            if d.enabled {
+                                failed.push(d.id.clone());
+                            }
+                        }
+                        _ => r.kick = true,
+                    }
                 }
             }
+            failed
+        };
+        for id in failed {
+            self.start(&id);
         }
     }
 
@@ -1088,10 +1104,20 @@ impl TunnelManager {
             }
             let delay = if exit_message == RESTARTED {
                 0
+            } else if let Some(&d) = BACKOFF.get(backoff_idx) {
+                backoff_idx += 1;
+                d
             } else {
-                BACKOFF[backoff_idx.min(BACKOFF.len() - 1)]
+                let n = BACKOFF.len();
+                self.log(&id, format!("[sshy] {exit_message}; gave up after {n} retries"));
+                self.set_status(&id, gen, |s| {
+                    s.state = "error";
+                    s.message = Some(format!("gave up after {n} retries: {exit_message}"));
+                    s.pid = None;
+                    s.retry_at = None;
+                });
+                return;
             };
-            backoff_idx += 1;
             self.log(&id, format!("[sshy] {exit_message}; retrying in {delay}s"));
             if !self.set_status(&id, gen, |s| {
                 s.state = "retrying";

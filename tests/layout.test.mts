@@ -1,14 +1,15 @@
 import {
   detectDropZone,
-  findGroupNeighbor,
-  listGroupIds,
-  moveTab,
-  normalizeHostLayout,
-  removeTabFromLayout,
+  dividers,
+  findNeighbor,
+  insertBeside,
+  listPanes,
+  normalizeLayout,
+  paneRects,
+  removePane,
+  restoreSession,
   setSplitRatio,
-  splitGroupWithNewTab,
   type LayoutNode,
-  type TabGroup,
 } from "../src/lib/layout.ts";
 
 let fail = 0;
@@ -17,85 +18,95 @@ const t = (name: string, got: unknown, want: unknown) => {
   if (!ok) fail++;
   console.log(ok ? "ok  " : "FAIL", name, ok ? "" : JSON.stringify({ got, want }));
 };
+const pane = (id: string): LayoutNode => ({ type: "pane", id });
 
-// Split a single group into two horizontal groups
-const g1: TabGroup = { id: "g1", tabIds: ["t1", "t2"], activeTabId: "t1" };
-const l0: LayoutNode = { type: "group", groupId: "g1" };
-const s1 = splitGroupWithNewTab(l0, { g1 }, "g1", "g2", "t3", "h");
-t("split creates two groups", listGroupIds(s1.layout), ["g1", "g2"]);
-t("new group has new tab", s1.groups.g2, { id: "g2", tabIds: ["t3"], activeTabId: "t3" });
-
-// Resize ratio is clamped
-const resized = setSplitRatio(s1.layout, [], 0.99);
-t("ratio clamped max", resized.type === "split" ? resized.ratio : 0, 0.85);
-const resizedMin = setSplitRatio(s1.layout, [], 0.01);
-t("ratio clamped min", resizedMin.type === "split" ? resizedMin.ratio : 0, 0.15);
-
-// Drag tab from g2 back into g1 (merge) -> g2 is pruned automatically
-const merged = moveTab(s1.layout, s1.groups, "t3", "g2", "g1", "center", "g3", 1);
-t("merge prunes empty source group", merged.layout, { type: "group", groupId: "g1" });
-t("merge inserts at index", merged.groups.g1.tabIds, ["t1", "t3", "t2"]);
-t("merge removes empty group entry", "g2" in merged.groups, false);
-
-// Reorder within same group
-const reordered = moveTab(merged.layout, merged.groups, "t2", "g1", "g1", "center", "g4", 0);
-t("reorder within group", reordered.groups.g1.tabIds, ["t2", "t1", "t3"]);
-
-// Drag tab to bottom edge of same group -> vertical split
-const vSplit = moveTab(reordered.layout, reordered.groups, "t3", "g1", "g1", "bottom", "g5");
-t("drag to bottom splits vertically", vSplit.layout, {
+// Splitting: p1 | p2, then p2 split down -> p1 | (p2 / p3)
+const s1 = insertBeside(pane("p1"), "p1", pane("p2"), "right");
+t("split right", s1, { type: "split", dir: "h", ratio: 0.5, a: pane("p1"), b: pane("p2") });
+const s2 = insertBeside(s1, "p2", pane("p3"), "bottom");
+t("panes in order", listPanes(s2), ["p1", "p2", "p3"]);
+t("left/top insert before", insertBeside(pane("p1"), "p1", pane("p0"), "top"), {
   type: "split",
   dir: "v",
   ratio: 0.5,
-  a: { type: "group", groupId: "g1" },
-  b: { type: "group", groupId: "g5" },
+  a: pane("p0"),
+  b: pane("p1"),
 });
-t("source group lost moved tab", vSplit.groups.g1.tabIds, ["t2", "t1"]);
-t("new group got moved tab", vSplit.groups.g5.tabIds, ["t3"]);
+t("unknown target is a no-op", insertBeside(s1, "nope", pane("x"), "left"), s1);
 
-// Splitting a 1-tab group against itself is a no-op
-const noop = moveTab(vSplit.layout, vSplit.groups, "t3", "g5", "g5", "right", "g6");
-t("self-split of 1-tab group is no-op", noop.layout, vSplit.layout);
+// Removing promotes the sibling
+t("remove promotes sibling", removePane(s2, "p2"), { ...s1, b: pane("p3") });
+t("remove last pane", removePane(pane("p1"), "p1"), null);
 
-// Close last tab in g5 -> prunes g5 back to g1
-const closed = removeTabFromLayout(vSplit.layout, vSplit.groups, "t3");
-t("closing last tab prunes group", closed.layout, { type: "group", groupId: "g1" });
-t("next active group is g1", closed.nextActiveGroupId, "g1");
+// Ratios are clamped, and nested paths work
+t("ratio clamped", (setSplitRatio(s1, [], 0.99) as { ratio: number }).ratio, 0.85);
+t("nested ratio", ((setSplitRatio(s2, ["b"], 0.3) as { b: { ratio: number } }).b).ratio, 0.3);
 
-// Geometric neighbor navigation in a 3-group layout: g1 | (g2 / g3)
-const three: LayoutNode = {
-  type: "split",
-  dir: "h",
-  ratio: 0.5,
-  a: { type: "group", groupId: "g1" },
-  b: {
-    type: "split",
-    dir: "v",
-    ratio: 0.5,
-    a: { type: "group", groupId: "g2" },
-    b: { type: "group", groupId: "g3" },
-  },
-};
-t("g1 -> right -> g2/g3", findGroupNeighbor(three, "g1", "right") !== null, true);
-t("g2 -> left -> g1", findGroupNeighbor(three, "g2", "left"), "g1");
-t("g3 -> left -> g1", findGroupNeighbor(three, "g3", "left"), "g1");
-t("g2 -> down -> g3", findGroupNeighbor(three, "g2", "down"), "g3");
-t("g3 -> up -> g2", findGroupNeighbor(three, "g3", "up"), "g2");
-t("g1 -> left -> null", findGroupNeighbor(three, "g1", "left"), null);
+// Geometry: p1 left half, p2 top right, p3 bottom right
+const rects = paneRects(s2);
+t("rect p1", rects.get("p1"), { x: 0, y: 0, w: 0.5, h: 1 });
+t("rect p3", rects.get("p3"), { x: 0.5, y: 0.5, w: 0.5, h: 0.5 });
+t("dividers", dividers(s2).map((d) => [d.path.join(""), d.dir]), [["", "h"], ["b", "v"]]);
 
-// Drop zone detection
+// Neighbour navigation
+t("p1 -> right", ["p2", "p3"].includes(findNeighbor(s2, "p1", "right")!), true);
+t("p2 -> left", findNeighbor(s2, "p2", "left"), "p1");
+t("p3 -> left", findNeighbor(s2, "p3", "left"), "p1");
+t("p2 -> down", findNeighbor(s2, "p2", "down"), "p3");
+t("p3 -> up", findNeighbor(s2, "p3", "up"), "p2");
+t("p1 -> left: none", findNeighbor(s2, "p1", "left"), null);
+
+// Drop zones: the nearest edge
 const box = { left: 0, top: 0, width: 400, height: 200 };
-t("zone center", detectDropZone(box, 200, 100), "center");
 t("zone left", detectDropZone(box, 20, 100), "left");
 t("zone right", detectDropZone(box, 380, 100), "right");
 t("zone top", detectDropZone(box, 200, 10), "top");
 t("zone bottom", detectDropZone(box, 200, 190), "bottom");
 
-// Legacy session migration
-let seq = 0;
-const migrated = normalizeHostLayout(["t1", "t2"], undefined, undefined, "t2", () => `g${++seq}`);
-t("legacy migration creates single group", migrated?.layout, { type: "group", groupId: "g1" });
-t("legacy migration preserves activeTabId", migrated?.groups.g1.activeTabId, "t2");
+// Saved layouts are validated: unknown panes dropped, junk rejected
+t("normalize drops panes", normalizeLayout(s2, (id) => id !== "p2"), { ...s1, b: pane("p3") });
+t("normalize junk", normalizeLayout({ type: "group", groupId: "g1" }, () => true), null);
+
+// Sessions from before split panes: one tab per terminal, active tab kept
+const terms = [
+  { id: "t1", host: "h", title: "a" },
+  { id: "t2", host: "h", title: "b" },
+];
+const legacy = restoreSession({ selected: "h", tabs: terms, activeByHost: { h: "t2" } });
+t("legacy terms", legacy.terms.map((x) => x.id), ["t1", "t2"]);
+t("legacy tabs", legacy.tabs.map((x) => [x.id, x.focus]), [["t1", "t1"], ["t2", "t2"]]);
+t("legacy active", legacy.activeByHost, { h: "t2" });
+
+// v0.1.7 tab groups: active terminal taken from the active group, or tunnels
+const v017 = restoreSession({
+  selected: "h",
+  tabs: terms,
+  groups: { g1: { activeTabId: "t2" } },
+  activeGroupByHost: { h: "g1" },
+});
+t("v0.1.7 active from group", v017.activeByHost, { h: "t2" });
+t("v0.1.7 tunnels open", restoreSession({ selected: "h", tabs: terms, tunnelsOpen: true }).activeByHost, {
+  h: "@tunnels",
+});
+
+// Current format: a split tab; a pane of another host and a duplicate are dropped,
+// a terminal no tab holds gets its own tab, a missing active tab falls back.
+const cur = restoreSession({
+  selected: "h",
+  terms: [...terms, { id: "t3", host: "h", title: "c" }, { id: "x", host: "other", title: "x" }],
+  tabs: [
+    { id: "A", host: "h", layout: { type: "split", dir: "h", ratio: 0.4, a: pane("t1"), b: pane("x") }, focus: "x" },
+    { id: "B", host: "h", layout: { type: "split", dir: "v", ratio: 0.5, a: pane("t2"), b: pane("t1") }, focus: "t2" },
+  ],
+  activeByHost: { h: "gone" },
+});
+t("current tabs", cur.tabs.map((x) => [x.id, x.layout.type, x.focus]), [
+  ["A", "pane", "t1"],
+  ["B", "pane", "t2"],
+  ["t3", "pane", "t3"],
+  ["x", "pane", "x"],
+]);
+t("current active fallback", cur.activeByHost, { h: "A", other: "x" });
 
 console.log(fail ? `${fail} failed` : "all passed");
 if (fail) process.exit(1);

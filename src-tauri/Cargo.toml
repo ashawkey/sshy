@@ -1,6 +1,6 @@
 [package]
 name = "sshy"
-version = "0.1.7"
+version = "0.1.8"
 description = "A minimal SSH terminal & tunnel manager"
 edition = "2021"
 rust-version = "1.91"

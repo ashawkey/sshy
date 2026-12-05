@@ -145,7 +145,7 @@
 
   /** Connection state across this host's terminal tabs. */
   function liveState(host: string) {
-    const tabs = app.tabs.filter((t) => t.host === host);
+    const tabs = app.terms.filter((t) => t.host === host);
     if (!tabs.length) return null;
     const conn = app.hostConn[host];
     if (conn?.state === "failed") return "error";

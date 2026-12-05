@@ -30,6 +30,12 @@ if (q.get("minimal")) { // README / site screenshot: one terminal tab, no tunnel
   layout.tabs = layout.tabs.filter((t) => t.id === "t1");
   defs.length = 0;
 }
+if (q.get("split")) { // t1 | t2 in one tab (current session format)
+  layout.terms = layout.tabs;
+  layout.tabs = [{ id: "A", host: "gpu-node-01", focus: "t1",
+    layout: { type: "split", dir: "h", ratio: 0.55, a: { type: "pane", id: "t1" }, b: { type: "pane", id: "t2" } } }];
+  layout.activeByHost = { "gpu-node-01": "A" };
+}
 mockIPC((cmd, args) => {
   switch (cmd) {
     case "platform": return q.get("platform") || "linux";
@@ -56,6 +62,12 @@ mockIPC((cmd, args) => {
       lines.forEach((l,i)=>setTimeout(()=>ch.onmessage({type:"data",data:l}), 50+i*20));
       return null;
     }
+    case "plugin:window|set_badge_count":
+    case "plugin:window|set_overlay_icon":
+    case "plugin:window|request_user_attention":
+      (window.__icon ||= []).push(`${cmd.split("|")[1]}:${JSON.stringify(args.value ?? null)}`);
+      return null;
+    case "plugin:window|is_focused": return false;
     default: return null;
   }
 });
@@ -120,7 +132,7 @@ if (q.get("test") === "drag") setTimeout(async () => {
 if (q.get("exit")) setTimeout(() => window.__chs["t1"].onmessage({ type: "exit", code: Number(q.get("exit")) }), 1200);
 if (q.get("test") === "title") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const tab = () => window.__app.tabs.find((t) => t.id === "t1");
+  const tab = () => window.__app.terms.find((t) => t.id === "t1");
   const label = () => document.querySelector('.tab.active .title')?.textContent;
   const s1 = window.__app.sessions.get("t1");
   const res = { before: label() };
@@ -154,7 +166,9 @@ if (q.get("report")) setTimeout(() => {
     hostConn: JSON.parse(JSON.stringify(window.__app.hostConn)),
     spawns: sp.length,
     rounds: [...new Set(sp.map((x) => Math.round((x.t - t0) / 1000)))],
-    tabStates: window.__app.tabs.map((t) => `${t.id}:${t.host}:${t.state}`),
+    tabStates: window.__app.terms.map((t) => `${t.id}:${t.host}:${t.state}`),
+    problems: window.__app.problems,
+    icon: window.__icon ?? [],
   });
   document.body.appendChild(out);
 }, Number(q.get("report")));
@@ -177,4 +191,36 @@ if (q.get("test") === "zoom") setTimeout(async () => {
   const out = document.createElement("pre"); out.id = "zoomtest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
 }, 1500);
 if (q.get("view")==="tunnels-sel") setTimeout(()=>{ app.selected="gpu-node-01"; app.activate("@tunnels"); }, 400);
+if (q.get("test") === "split") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const a = window.__app;
+  const bar = () => [...document.querySelectorAll(".strip .tab .title")].map((e) => e.textContent);
+  const shown = () => [...document.querySelectorAll(".slot")].filter((e) => e.style.display !== "none").map((e) => {
+    const r = e.getBoundingClientRect(); return `${e.dataset.pane}:${Math.round(r.width)}x${Math.round(r.height)}`; });
+  const res = { start: { bar: bar(), shown: shown() } };
+  a.splitTab("h"); await sleep(300);
+  res.splitH = { bar: bar(), shown: shown(), panes: a.visible.size, focused: a.focused !== "t1",
+    frame: getComputedStyle(document.querySelector(".slot.focused"), "::after").borderTopColor };
+  a.splitTab("v"); await sleep(300);
+  res.splitV = { panes: a.visible.size, rows: a.sessions.get(a.focused).term.rows, t1rows: a.sessions.get("t1").term.rows };
+  a.activate("@tunnels"); await sleep(200);
+  res.tunnels = { panel: !!document.querySelector(".panel"), shown: shown().length, back: !!document.querySelector(".back-btn") };
+  a.activate(a.hostTabs[0].id); await sleep(200);
+  res.back = { panes: a.visible.size };
+  a.runShortcut("closeTab"); await sleep(200);
+  res.closePane = { panes: a.visible.size, terms: a.terms.length };
+  // drag "htop" tab (t2) onto the left edge of pane t1
+  const tabEl = [...document.querySelectorAll(".strip .tab")][1];
+  const tr = tabEl.getBoundingClientRect(), pr = document.querySelector('[data-pane="t1"]').getBoundingClientRect();
+  const ev = (type, x, y, buttons) => (type === "pointerdown" ? tabEl : window).dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "mouse", button: 0, buttons, clientX: x, clientY: y }));
+  ev("pointerdown", tr.x + 20, tr.y + 10, 1);
+  ev("pointermove", tr.x + 30, tr.y + 60, 1); ev("pointermove", pr.x + 10, pr.y + pr.height / 2, 1); await sleep(50);
+  res.dropPreview = document.querySelector(".drop-preview")?.className;
+  ev("pointerup", pr.x + 10, pr.y + pr.height / 2, 0); await sleep(300);
+  res.merged = { bar: bar(), panes: a.visible.size, first: [...a.visible][0] };
+  await sleep(400);
+  const saved = JSON.parse(window.__store?.["session.json"] || "{}");
+  res.saved = { terms: saved.terms?.length, tabs: saved.tabs?.map((t) => t.layout.type), active: saved.activeByHost };
+  const out = document.createElement("pre"); out.id = "splittest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
 </script></body></html>

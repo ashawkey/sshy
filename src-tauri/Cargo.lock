@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "sshy"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "dirs 6.0.0",
  "glob",

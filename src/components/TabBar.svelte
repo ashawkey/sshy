@@ -7,15 +7,10 @@
   const troubled = $derived(
     app.tunnels.some((t) => t.enabled && ["retrying", "error"].includes(app.statuses[t.id]?.state ?? "")),
   );
-
-  function toggleTunnels() {
-    if (app.tunnelsOpen && app.currentLayout) {
-      app.tunnelsOpen = false;
-      app.persistLayout();
-    } else {
-      app.activate(TUNNELS_TAB);
-    }
-  }
+  const failed = $derived(app.tunnels.some((t) => t.enabled && app.statuses[t.id]?.state === "error"));
+  const mac = $derived(app.platform === "macos");
+  const splitRight = $derived(mac ? "⌘D" : "Ctrl+Shift+D");
+  const splitDown = $derived(mac ? "⇧⌘D" : "Ctrl+Shift+E");
 </script>
 
 <div class="bar" class:collapsed={app.sidebarCollapsed} data-tauri-drag-region>
@@ -30,43 +25,26 @@
     </button>
   {/if}
   <button
-    class="tab pinned"
-    class:active={app.tunnelsOpen}
-    onclick={toggleTunnels}
+    class="pinned"
+    class:active={app.active === TUNNELS_TAB}
+    onclick={() => app.activate(TUNNELS_TAB)}
     title="Persistent commands"
     aria-label="Persistent commands"
   >
     <Icon name="tunnel" size={16} />
     {#if running || troubled}
-      <span class="pill" class:warn={troubled}>{running}</span>
+      <span class="pill" class:warn={troubled} class:error={failed}>{running}</span>
     {/if}
   </button>
 
-  {#if !app.isSplit && app.activeGroupId}
-    <TabStrip groupId={app.activeGroupId} />
-  {:else if app.isSplit}
-    <div class="split-spacer" data-tauri-drag-region>
-      {#if app.tunnelsOpen}
-        <button class="back-btn" onclick={() => ((app.tunnelsOpen = false), app.persistLayout())}>
-          <Icon name="terminal" size={13} />
-          Back to split terminals
-        </button>
-      {/if}
-    </div>
-  {:else}
-    <div class="split-spacer" data-tauri-drag-region>
-      <button class="icon-btn" onclick={() => app.newTab()} title="New terminal">
-        <Icon name="plus" />
-      </button>
-    </div>
-  {/if}
+  <TabStrip />
 
-  {#if !app.tunnelsOpen && app.currentLayout}
+  {#if app.activeTab}
     <div class="split-actions">
       <button
         class="icon-btn sm"
         onclick={() => app.splitTab("h")}
-        title="Split right (Mod+D)"
+        title="Split right ({splitRight})"
         aria-label="Split right"
       >
         <Icon name="splitH" size={14} />
@@ -74,7 +52,7 @@
       <button
         class="icon-btn sm"
         onclick={() => app.splitTab("v")}
-        title="Split down"
+        title="Split down ({splitDown})"
         aria-label="Split down"
       >
         <Icon name="splitV" size={14} />
@@ -104,13 +82,17 @@
   .sidebar-btn {
     margin-right: 2px;
   }
-  .tab {
+  .pinned {
     position: relative;
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
     height: 32px;
+    margin-right: 2px;
+    padding: 0 9px;
     border-radius: 11px;
+    font-weight: 560;
     color: var(--text-2);
     cursor: pointer;
     background: var(--glass-soft);
@@ -120,12 +102,12 @@
       border-color 0.15s,
       color 0.15s;
   }
-  .tab:hover {
+  .pinned:hover {
     background: var(--surface);
     border-color: color-mix(in srgb, var(--text) 14%, transparent);
     color: var(--text);
   }
-  .tab.active {
+  .pinned.active {
     color: var(--text);
     font-weight: 560;
     background: var(--glass-strong);
@@ -134,39 +116,6 @@
       0 1px 2px rgba(15, 23, 42, 0.08),
       0 3px 8px rgba(15, 23, 42, 0.07),
       var(--glass-shine);
-  }
-  .pinned {
-    flex: none;
-    min-width: 0;
-    gap: 5px;
-    padding: 0 9px;
-    font-weight: 560;
-  }
-  .split-spacer {
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 4px;
-  }
-  .back-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 9px;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    color: var(--text-2);
-    font-size: 12px;
-    font-weight: 550;
-  }
-  .back-btn:hover {
-    background: var(--hover);
-    color: var(--text);
   }
   .split-actions {
     flex: none;
@@ -188,6 +137,10 @@
   .pill.warn {
     color: var(--orange);
     background: color-mix(in srgb, var(--orange) 16%, transparent);
+  }
+  .pill.error {
+    color: #fff;
+    background: var(--red);
   }
   .where {
     flex: none;

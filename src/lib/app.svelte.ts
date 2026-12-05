@@ -5,28 +5,35 @@ import { TermSession, historyKey, type ConnState, type StateDetail } from "./ter
 import { applyTheme, loadTheme, nextTheme, watchTheme, type ThemeChoice } from "./theme";
 import { dirLabel } from "./command";
 import { loadFontSize, saveFontSize, stepFontSize } from "./fontsize";
+import { moveWithinGroup } from "./order";
 import {
-  findGroupNeighbor,
-  findGroupOfTab,
-  listGroupIds,
-  moveTab,
-  normalizeHostLayout,
-  removeTabFromLayout,
+  findNeighbor,
+  insertBeside,
+  listPanes,
+  removePane,
+  restoreSession,
   setSplitRatio,
-  splitGroupWithNewTab,
+  TUNNELS_TAB,
   type DropZone,
   type LayoutNode,
   type NavDir,
+  type SavedTab,
+  type SavedTerm,
   type SplitDir,
-  type TabGroup,
+  type StoredSession,
   type TreePath,
 } from "./layout";
+import { IconAlert, problemCount } from "./alert";
 
+export { TUNNELS_TAB };
 export const LOCAL = "@local";
-export const TUNNELS_TAB = "@tunnels";
 const LAYOUT_KEY = "session.json";
 
-export interface TabInfo {
+/** A tab in the top bar: one terminal, or several split panes. */
+export type TabInfo = SavedTab;
+
+/** One terminal (a pane of some tab). */
+export interface TermInfo {
   id: string;
   host: string;
   /** Title set by the shell (OSC 0/2), or the host name. */
@@ -66,14 +73,16 @@ export function clampSidebarWidth(w: number): number {
   return Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.round(w)));
 }
 
+/** A tab being dragged: reordered within the bar, or dropped on a pane's edge to join that tab. */
 export interface TabDrag {
   tabId: string;
-  fromGroupId: string;
   x: number;
   y: number;
-  targetGroupId: string | null;
-  zone: DropZone | null;
+  /** Bar slot it would move to (null: not over the bar). */
   insertIndex: number | null;
+  /** Pane of the active tab it would be put beside, and on which side. */
+  pane: string | null;
+  zone: DropZone | null;
 }
 
 interface SavedLayout {
@@ -82,12 +91,9 @@ interface SavedLayout {
   hostOrder?: string[];
   sidebarCollapsed?: boolean;
   sidebarWidth?: number;
-  tabs: { id: string; host: string; title: string; workdir?: string }[];
-  activeByHost?: Record<string, string>;
-  layoutByHost?: Record<string, LayoutNode>;
-  groups?: Record<string, TabGroup>;
-  activeGroupByHost?: Record<string, string>;
-  tunnelsOpen?: boolean;
+  terms: SavedTerm[];
+  tabs: SavedTab[];
+  activeByHost: Record<string, string>;
 }
 
 export type Shortcut =
@@ -153,10 +159,6 @@ function newId() {
   return "tab-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
 
-function newGroupId() {
-  return "grp-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-}
-
 function cleanTitle(t: string) {
   t = t.trim();
   return t.length > 48 ? t.slice(0, 47) + "…" : t;
@@ -168,13 +170,13 @@ class AppState {
   selected = $state(LOCAL);
   /** Saved sidebar order of ssh hosts; unlisted hosts follow in config order. */
   hostOrder = $state<string[]>([]);
+  /** Top-bar tabs of all hosts, in bar order. */
   tabs = $state<TabInfo[]>([]);
-  /** VS Code–style tab groups and split layout trees per host. */
-  groups = $state<Record<string, TabGroup>>({});
-  layoutByHost = $state<Record<string, LayoutNode>>({});
-  activeGroupByHost = $state<Record<string, string>>({});
-  tunnelsOpen = $state(false);
-  /** Active pointer drag of a tab (null = not dragging). */
+  /** All terminals (panes of the tabs). */
+  terms = $state<TermInfo[]>([]);
+  /** Active tab per host (a tab id, or TUNNELS_TAB). */
+  activeByHost = $state<Record<string, string>>({});
+  /** Pointer drag of a tab (null = not dragging). */
   tabDrag = $state<TabDrag | null>(null);
   tunnels = $state<TunnelDef[]>([]);
   statuses = $state<Record<string, TunnelStatus>>({});
@@ -196,36 +198,25 @@ class AppState {
   /** Terminal font size (px), shared by all tabs. */
   fontSize = $state(loadFontSize());
 
-  /** Non-reactive: xterm instances keyed by tab id. */
+  /** Non-reactive: xterm instances keyed by terminal id. */
   sessions = new Map<string, TermSession>();
 
   hostTabs = $derived(this.tabs.filter((t) => t.host === this.selected));
-  currentLayout = $derived<LayoutNode | null>(this.layoutByHost[this.selected] ?? null);
-  isSplit = $derived(this.currentLayout?.type === "split");
-  activeGroupId = $derived.by(() => {
-    const gid = this.activeGroupByHost[this.selected];
-    if (gid && this.groups[gid]) return gid;
-    return listGroupIds(this.currentLayout)[0] ?? "";
-  });
-  active = $derived(
-    this.tunnelsOpen ? TUNNELS_TAB : (this.groups[this.activeGroupId]?.activeTabId ?? TUNNELS_TAB),
-  );
-  /** All tab ids currently visible on screen (one per split group on the selected host). */
-  visibleTabIds = $derived.by(() => {
-    const out = new Set<string>();
-    if (this.tunnelsOpen) return out;
-    for (const gid of listGroupIds(this.currentLayout)) {
-      const tid = this.groups[gid]?.activeTabId;
-      if (tid) out.add(tid);
-    }
-    return out;
-  });
+  /** Active tab id of the selected host, or TUNNELS_TAB. */
+  active = $derived(this.activeByHost[this.selected] ?? TUNNELS_TAB);
+  activeTab = $derived(this.tabs.find((t) => t.id === this.active && t.host === this.selected) ?? null);
+  /** The terminal that has the keyboard: the active tab's focused pane. */
+  focused = $derived(this.activeTab?.focus ?? null);
+  /** Terminals on screen: the active tab's panes. */
+  visible = $derived(new Set(this.activeTab ? listPanes(this.activeTab.layout) : []));
+  /** Gave-up persistent commands and hosts; shown on the app icon. */
+  problems = $derived(problemCount(this.tunnels, this.statuses, this.hostConn));
 
   /** Hosts from ssh config, plus any host that still has tabs or tunnels. */
   allHosts = $derived.by(() => {
     const names = new Set(this.hosts.map((h) => h.name));
     const extra: HostEntry[] = [];
-    for (const n of [...this.tabs.map((t) => t.host), ...this.tunnels.map((t) => t.host)]) {
+    for (const n of [...this.terms.map((t) => t.host), ...this.tunnels.map((t) => t.host)]) {
       if (n && n !== LOCAL && !names.has(n)) {
         names.add(n);
         extra.push({ name: n, hostname: null, user: null, port: null, proxy_jump: null });
@@ -268,6 +259,10 @@ class AppState {
       }
     });
     setInterval(() => void this.saveHistories(), 15_000);
+    const alert = new IconAlert(this.platform);
+    $effect.root(() => {
+      $effect(() => alert.update(this.problems));
+    });
     this.ready = true;
   }
 
@@ -290,15 +285,16 @@ class AppState {
   }
 
   openSearch() {
-    if (this.active === TUNNELS_TAB) return;
+    if (!this.focused) return;
     this.quickSwitchOpen = false;
     this.searchOpen = true;
   }
 
   closeSearch() {
     this.searchOpen = false;
-    this.sessions.get(this.active)?.clearSearch();
-    this.sessions.get(this.active)?.focus();
+    const s = this.focused ? this.sessions.get(this.focused) : undefined;
+    s?.clearSearch();
+    s?.focus();
   }
 
   openQuickSwitch() {
@@ -307,7 +303,7 @@ class AppState {
 
   closeQuickSwitch() {
     this.quickSwitchOpen = false;
-    if (this.active !== TUNNELS_TAB) this.sessions.get(this.active)?.focus();
+    if (this.focused) this.sessions.get(this.focused)?.focus();
   }
 
   async reloadTunnels() {
@@ -324,44 +320,45 @@ class AppState {
     return host === LOCAL ? { kind: "local" } : { kind: "ssh", host };
   }
 
-  private makeSession(tab: TabInfo): TermSession {
-    const s = new TermSession(tab.id, this.target(tab.host), {
+  private makeSession(term: TermInfo): TermSession {
+    const find = () => this.terms.find((x) => x.id === term.id);
+    const s = new TermSession(term.id, this.target(term.host), {
       onState: (state, detail) => {
-        const t = this.tabs.find((x) => x.id === tab.id);
+        const t = find();
         if (t) {
           t.state = state;
           t.detail = detail;
         }
       },
       onTitle: (title) => {
-        const t = this.tabs.find((x) => x.id === tab.id);
+        const t = find();
         if (t && title.trim()) {
           t.title = cleanTitle(title);
           this.persistLayout();
         }
       },
       onProc: (name) => {
-        const t = this.tabs.find((x) => x.id === tab.id);
+        const t = find();
         if (t) t.proc = name;
       },
       onCwd: (cwd) => {
-        const t = this.tabs.find((x) => x.id === tab.id);
+        const t = find();
         if (t) t.cwd = cwd;
       },
       onWorkdir: (dir) => {
-        const t = this.tabs.find((x) => x.id === tab.id);
+        const t = find();
         if (t) {
           t.workdir = dir;
           this.persistLayout();
         }
       },
-      onConnLost: (error, healthy) => this.hostLost(tab.host, error, healthy),
-      onHealthy: () => this.hostHealthy(tab.host),
-      requestRetry: () => this.reconnectHost(tab.host),
+      onConnLost: (error, healthy) => this.hostLost(term.host, error, healthy),
+      onHealthy: () => this.hostHealthy(term.host),
+      requestRetry: () => this.reconnectHost(term.host),
       isAppShortcut: (e) => matchShortcut(e) !== null,
     }, this.fontSize);
-    s.workdir = tab.workdir ?? null;
-    this.sessions.set(tab.id, s);
+    s.workdir = term.workdir ?? null;
+    this.sessions.set(term.id, s);
     return s;
   }
 
@@ -369,176 +366,146 @@ class AppState {
     return host === LOCAL ? "local" : host;
   }
 
-  newTab(host = this.selected, targetGroupId?: string, workdir?: string) {
-    const tab: TabInfo = {
-      id: newId(),
-      host,
-      title: this.defaultTitle(host),
-      workdir,
-      state: "connecting",
-    };
-    const s = this.makeSession(tab);
+  /** Start a terminal (not yet placed in any tab). */
+  private newTerm(host: string, workdir?: string): string {
+    const term: TermInfo = { id: newId(), host, title: this.defaultTitle(host), workdir, state: "connecting" };
+    const s = this.makeSession(term);
+    this.terms.push(term);
+    void s.connect();
+    return term.id;
+  }
+
+  newTab(host = this.selected) {
+    const id = this.newTerm(host);
+    const tab: TabInfo = { id: newId(), host, layout: { type: "pane", id }, focus: id };
     this.tabs.push(tab);
-
-    const hostLayout = this.layoutByHost[host];
-    const hostGroupIds = listGroupIds(hostLayout);
-    let gid =
-      targetGroupId && hostGroupIds.includes(targetGroupId)
-        ? targetGroupId
-        : this.activeGroupByHost[host] && hostGroupIds.includes(this.activeGroupByHost[host])
-          ? this.activeGroupByHost[host]
-          : hostGroupIds[0];
-
-    if (!gid || !this.groups[gid]) {
-      gid = newGroupId();
-      this.groups = { ...this.groups, [gid]: { id: gid, tabIds: [tab.id], activeTabId: tab.id } };
-      this.layoutByHost = { ...this.layoutByHost, [host]: { type: "group", groupId: gid } };
-    } else {
-      const g = this.groups[gid];
-      this.groups = {
-        ...this.groups,
-        [gid]: { ...g, tabIds: [...g.tabIds, tab.id], activeTabId: tab.id },
-      };
-    }
-
-    this.activeGroupByHost = { ...this.activeGroupByHost, [host]: gid };
-    this.tunnelsOpen = false;
+    this.activeByHost[host] = tab.id;
     if (this.selected !== host) this.selected = host;
-    void s.connect();
     this.persistLayout();
   }
 
-  /** Split the target (or active) group in `dir` with a fresh terminal inheriting workdir. */
-  splitTab(dir: SplitDir, targetGroupId?: string) {
-    const host = this.selected;
-    const layout = this.layoutByHost[host];
-    const gid = targetGroupId ?? this.activeGroupId;
-    if (!layout || !gid || !this.groups[gid]) {
-      this.newTab(host);
-      return;
-    }
-    const curTabId = this.groups[gid].activeTabId;
-    const curWorkdir = this.sessions.get(curTabId)?.workdir ?? this.tabs.find((t) => t.id === curTabId)?.workdir;
-
-    const tab: TabInfo = {
-      id: newId(),
-      host,
-      title: this.defaultTitle(host),
-      workdir: curWorkdir ?? undefined,
-      state: "connecting",
-    };
-    const s = this.makeSession(tab);
-    this.tabs.push(tab);
-
-    const newGid = newGroupId();
-    const res = splitGroupWithNewTab(layout, this.groups, gid, newGid, tab.id, dir);
-    this.layoutByHost = { ...this.layoutByHost, [host]: res.layout };
-    this.groups = res.groups;
-    this.activeGroupByHost = { ...this.activeGroupByHost, [host]: newGid };
-    this.tunnelsOpen = false;
-    void s.connect();
+  /** Split the focused pane of the active tab; the new shell starts in its directory. */
+  splitTab(dir: SplitDir) {
+    const tab = this.activeTab;
+    if (!tab) return this.newTab();
+    const cur = tab.focus;
+    const workdir = this.sessions.get(cur)?.workdir ?? this.terms.find((t) => t.id === cur)?.workdir;
+    const id = this.newTerm(tab.host, workdir ?? undefined);
+    tab.layout = insertBeside(tab.layout, cur, { type: "pane", id }, dir === "h" ? "right" : "bottom");
+    tab.focus = id;
     this.persistLayout();
   }
 
-  closeTab(id: string) {
-    const idx = this.tabs.findIndex((t) => t.id === id);
-    if (idx < 0) return;
-    const tab = this.tabs[idx];
+  private disposeTerm(id: string) {
     this.sessions.get(id)?.dispose();
     this.sessions.delete(id);
     void api.storeRemove(historyKey(id)).catch(() => {});
-    this.tabs.splice(idx, 1);
+    const idx = this.terms.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const host = this.terms[idx].host;
+    this.terms.splice(idx, 1);
+    if (!this.terms.some((t) => t.host === host)) {
+      const timer = this.hostTimers.get(host);
+      if (timer) clearTimeout(timer);
+      this.hostTimers.delete(host);
+      delete this.hostConn[host];
+    }
+  }
 
-    const layout = this.layoutByHost[tab.host];
-    if (layout) {
-      const res = removeTabFromLayout(layout, this.groups, id);
-      this.groups = res.groups;
-      if (res.layout) {
-        this.layoutByHost = { ...this.layoutByHost, [tab.host]: res.layout };
-        if (res.nextActiveGroupId && !this.groups[this.activeGroupByHost[tab.host]]) {
-          this.activeGroupByHost = { ...this.activeGroupByHost, [tab.host]: res.nextActiveGroupId };
-        }
-      } else {
-        const nextLayouts = { ...this.layoutByHost };
-        delete nextLayouts[tab.host];
-        this.layoutByHost = nextLayouts;
-        const nextActive = { ...this.activeGroupByHost };
-        delete nextActive[tab.host];
-        this.activeGroupByHost = nextActive;
-        if (this.selected === tab.host) this.tunnelsOpen = true;
+  /** Remove a tab from the bar; its neighbour (or the persistent commands tab) becomes active. */
+  private dropTab(tab: TabInfo) {
+    const siblings = this.tabs.filter((t) => t.host === tab.host);
+    const pos = siblings.indexOf(tab);
+    this.tabs.splice(this.tabs.indexOf(tab), 1);
+    if (this.activeByHost[tab.host] === tab.id) {
+      const next = siblings[pos + 1] ?? siblings[pos - 1];
+      this.activeByHost[tab.host] = next ? next.id : TUNNELS_TAB;
+    }
+  }
+
+  /** Close a tab and every pane in it. */
+  closeTab(id: string) {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    for (const pane of listPanes(tab.layout)) this.disposeTerm(pane);
+    this.dropTab(tab);
+    this.persistLayout();
+  }
+
+  /** Close one pane; its tab goes when its last pane does. */
+  closePane(id: string) {
+    const tab = this.tabs.find((t) => listPanes(t.layout).includes(id));
+    if (!tab) return;
+    const panes = listPanes(tab.layout);
+    const layout = removePane(tab.layout, id);
+    this.disposeTerm(id);
+    if (!layout) {
+      this.dropTab(tab);
+    } else {
+      tab.layout = layout;
+      if (tab.focus === id) {
+        const i = panes.indexOf(id);
+        tab.focus = panes[i + 1] ?? panes[i - 1];
       }
     }
-
-    if (!this.tabs.some((t) => t.host === tab.host)) {
-      const timer = this.hostTimers.get(tab.host);
-      if (timer) clearTimeout(timer);
-      this.hostTimers.delete(tab.host);
-      delete this.hostConn[tab.host];
-    }
     this.persistLayout();
   }
 
-  activate(id: string, groupId?: string) {
-    if (id === TUNNELS_TAB) {
-      this.tunnelsOpen = true;
-      this.persistLayout();
-      return;
-    }
-    this.tunnelsOpen = false;
+  activate(id: string) {
     const tab = this.tabs.find((t) => t.id === id);
-    if (tab && tab.host !== this.selected) this.selected = tab.host;
-    const gid = groupId ?? findGroupOfTab(this.groups, id);
-    if (gid && this.groups[gid]) {
-      this.groups = { ...this.groups, [gid]: { ...this.groups[gid], activeTabId: id } };
-      this.activeGroupByHost = { ...this.activeGroupByHost, [this.selected]: gid };
-    }
+    if (tab) this.selected = tab.host;
+    else if (id !== TUNNELS_TAB) return;
+    this.activeByHost[this.selected] = id;
     this.persistLayout();
   }
 
-  focusGroup(groupId: string) {
-    const g = this.groups[groupId];
-    if (!g) return;
-    this.tunnelsOpen = false;
-    this.activeGroupByHost = { ...this.activeGroupByHost, [this.selected]: groupId };
+  focusPane(id: string) {
+    const tab = this.activeTab;
+    if (!tab || tab.focus === id || !listPanes(tab.layout).includes(id)) return;
+    tab.focus = id;
     this.persistLayout();
   }
 
-  focusGroupDirection(dir: NavDir) {
-    if (!this.currentLayout || !this.activeGroupId) return;
-    const next = findGroupNeighbor(this.currentLayout, this.activeGroupId, dir);
+  private focusDirection(dir: NavDir) {
+    const tab = this.activeTab;
+    if (!tab) return;
+    const next = findNeighbor(tab.layout, tab.focus, dir);
     if (!next) return;
-    this.focusGroup(next);
-    const tid = this.groups[next]?.activeTabId;
-    if (tid) this.sessions.get(tid)?.focus();
+    this.focusPane(next);
+    this.sessions.get(next)?.focus();
   }
 
   setSplitRatio(path: TreePath, ratio: number) {
-    const layout = this.layoutByHost[this.selected];
-    if (!layout) return;
-    this.layoutByHost = { ...this.layoutByHost, [this.selected]: setSplitRatio(layout, path, ratio) };
+    const tab = this.activeTab;
+    if (!tab) return;
+    tab.layout = setSplitRatio(tab.layout, path, ratio);
     this.persistLayout();
   }
 
-  moveTabByDrop(
-    tabId: string,
-    fromGroupId: string,
-    targetGroupId: string,
-    zone: DropZone,
-    insertIndex?: number | null,
-  ) {
-    const layout = this.layoutByHost[this.selected];
-    if (!layout) return;
-    const res = moveTab(layout, this.groups, tabId, fromGroupId, targetGroupId, zone, newGroupId(), insertIndex);
-    this.layoutByHost = { ...this.layoutByHost, [this.selected]: res.layout };
-    this.groups = res.groups;
-    this.activeGroupByHost = { ...this.activeGroupByHost, [this.selected]: res.activeGroupId };
-    this.tunnelsOpen = false;
+  /** Drag-reorder: move tab `id` to slot `to` among the selected host's tabs. */
+  moveTab(id: string, to: number) {
+    const ids = this.tabs.map((t) => t.id);
+    const group = this.hostTabs.map((t) => t.id);
+    const order = moveWithinGroup(ids, group, group.indexOf(id), to);
+    if (order === ids) return;
+    const byId = new Map(this.tabs.map((t) => [t.id, t]));
+    this.tabs = order.map((x) => byId.get(x)!);
+    this.persistLayout();
+  }
+
+  /** Drop tab `id` onto the `zone` edge of pane `target` in the active tab: its panes join that tab. */
+  mergeTab(id: string, target: string, zone: DropZone) {
+    const src = this.tabs.find((t) => t.id === id);
+    const dst = this.activeTab;
+    if (!src || !dst || src === dst || src.host !== dst.host) return;
+    dst.layout = insertBeside(dst.layout, target, src.layout, zone);
+    dst.focus = src.focus;
+    this.tabs.splice(this.tabs.indexOf(src), 1);
     this.persistLayout();
   }
 
   selectHost(host: string) {
     this.selected = host;
-    this.tunnelsOpen = false;
     if (!this.tabs.some((t) => t.host === host)) this.newTab(host);
     this.persistLayout();
   }
@@ -559,33 +526,27 @@ class AppState {
     this.persistLayout();
   }
 
-  /** Ordered ids in the active group's tab strip (tunnels tab first). */
-  private strip() {
-    const g = this.groups[this.activeGroupId];
-    return [TUNNELS_TAB, ...(g ? g.tabIds : this.hostTabs.map((t) => t.id))];
-  }
-
   runShortcut(s: Shortcut) {
-    const strip = this.strip();
+    const strip = [TUNNELS_TAB, ...this.hostTabs.map((t) => t.id)];
     const cur = strip.indexOf(this.active);
     switch (s) {
       case "newTab":
         return this.newTab();
       case "closeTab":
-        if (this.active !== TUNNELS_TAB) this.closeTab(this.active);
+        if (this.focused) this.closePane(this.focused);
         return;
       case "splitH":
         return this.splitTab("h");
       case "splitV":
         return this.splitTab("v");
       case "focusLeft":
-        return this.focusGroupDirection("left");
+        return this.focusDirection("left");
       case "focusRight":
-        return this.focusGroupDirection("right");
+        return this.focusDirection("right");
       case "focusUp":
-        return this.focusGroupDirection("up");
+        return this.focusDirection("up");
       case "focusDown":
-        return this.focusGroupDirection("down");
+        return this.focusDirection("down");
       case "find":
         return this.openSearch();
       case "toggleSidebar":
@@ -648,11 +609,11 @@ class AppState {
     this.hostConn[host] = c;
   }
 
-  /** Reconnect every waiting tab of `host` (one attempt round). */
+  /** Reconnect every waiting terminal of `host` (one attempt round). */
   private runAttempt(host: string) {
     const c = this.hostConn[host];
     if (c) this.hostConn[host] = { ...c, retryAt: undefined };
-    for (const t of this.tabs) {
+    for (const t of this.terms) {
       if (t.host === host && t.state === "reconnecting") void this.sessions.get(t.id)?.connect();
     }
   }
@@ -678,21 +639,46 @@ class AppState {
     if (timer) clearTimeout(timer);
     this.hostTimers.delete(host);
     delete this.hostConn[host];
-    // Tabs that were still waiting can follow now.
-    for (const t of this.tabs) {
+    // Terminals that were still waiting can follow now.
+    for (const t of this.terms) {
       if (t.host === host && t.state === "reconnecting") void this.sessions.get(t.id)?.connect();
     }
   }
 
   /**
-   * Label for a tab, VS Code style: the running command (local: the
-   * foreground process, e.g. "zsh" when idle). Idle ssh tabs show the
+   * Label for a terminal, VS Code style: the running command (local: the
+   * foreground process, e.g. "zsh" when idle). Idle ssh terminals show the
    * prompt's directory; otherwise the shell's title / host name.
    */
-  tabLabel(t: TabInfo) {
+  termLabel(t: TermInfo) {
     if (t.proc) return t.proc;
     if (t.cwd) return dirLabel(t.cwd);
     return t.title;
+  }
+
+  term(id: string) {
+    return this.terms.find((t) => t.id === id);
+  }
+
+  /** A tab is labelled by its focused pane. */
+  tabTerm(tab: TabInfo) {
+    return this.term(tab.focus);
+  }
+
+  tabLabel(tab: TabInfo) {
+    const t = this.tabTerm(tab);
+    return t ? this.termLabel(t) : "";
+  }
+
+  /** Dot state of a tab: the worst of its panes. */
+  tabState(tab: TabInfo): string {
+    const states: string[] = listPanes(tab.layout).map((id) => {
+      const t = this.term(id);
+      if (!t) return "exited";
+      return t.state === "reconnecting" && this.hostConn[t.host]?.state === "failed" ? "error" : t.state;
+    });
+    for (const s of ["error", "reconnecting", "exited", "connecting"]) if (states.includes(s)) return s;
+    return "connected";
   }
 
   // ------------------------------------------------------------- tunnels
@@ -742,24 +728,22 @@ class AppState {
       hostOrder: $state.snapshot(this.hostOrder),
       sidebarCollapsed: this.sidebarCollapsed,
       sidebarWidth: this.sidebarWidth,
-      tabs: this.tabs.map(({ id, host, title, workdir }) => ({ id, host, title, workdir })),
-      layoutByHost: $state.snapshot(this.layoutByHost),
-      groups: $state.snapshot(this.groups),
-      activeGroupByHost: $state.snapshot(this.activeGroupByHost),
-      tunnelsOpen: this.tunnelsOpen,
+      terms: this.terms.map(({ id, host, title, workdir }) => ({ id, host, title, workdir })),
+      tabs: $state.snapshot(this.tabs),
+      activeByHost: $state.snapshot(this.activeByHost),
     };
     await api.storeWrite(LAYOUT_KEY, JSON.stringify(layout)).catch(() => {});
   }
 
   private async restoreLayout() {
-    let layout: SavedLayout | null = null;
+    let layout: (StoredSession & Partial<SavedLayout>) | null = null;
     try {
       const raw = await api.storeRead(LAYOUT_KEY);
       layout = raw ? JSON.parse(raw) : null;
     } catch {
       layout = null;
     }
-    if (!layout || !Array.isArray(layout.tabs)) {
+    if (!layout || typeof layout !== "object") {
       this.newTab(LOCAL);
       return;
     }
@@ -770,45 +754,19 @@ class AppState {
     }
     this.selected = layout.selected || LOCAL;
 
+    const saved = restoreSession(layout);
     const histories = await Promise.all(
-      layout.tabs.map((t) => api.storeRead(historyKey(t.id)).catch(() => null)),
+      saved.terms.map((t) => api.storeRead(historyKey(t.id)).catch(() => null)),
     );
-    layout.tabs.forEach((saved, i) => {
-      const tab: TabInfo = { ...saved, state: "connecting" };
-      const s = this.makeSession(tab);
+    saved.terms.forEach(({ id, host, title, workdir }, i) => {
+      const term: TermInfo = { id, host, title, workdir, state: "connecting" };
+      const s = this.makeSession(term);
       if (histories[i]) s.restoreHistory(histories[i]!);
-      this.tabs.push(tab);
+      this.terms.push(term);
       void s.connect();
     });
-
-    // Reconcile per-host split trees (also migrates legacy session.json seamlessly).
-    const nextLayouts: Record<string, LayoutNode> = {};
-    const nextGroups: Record<string, TabGroup> = {};
-    const nextActiveGroup: Record<string, string> = {};
-    const hosts = [...new Set(this.tabs.map((t) => t.host))];
-    for (const host of hosts) {
-      const hostTabIds = this.tabs.filter((t) => t.host === host).map((t) => t.id);
-      const norm = normalizeHostLayout(
-        hostTabIds,
-        layout.layoutByHost?.[host],
-        layout.groups,
-        layout.activeByHost?.[host],
-        newGroupId,
-      );
-      if (norm) {
-        nextLayouts[host] = norm.layout;
-        Object.assign(nextGroups, norm.groups);
-        const savedGid = layout.activeGroupByHost?.[host];
-        nextActiveGroup[host] = savedGid && norm.groups[savedGid] ? savedGid : listGroupIds(norm.layout)[0];
-      }
-    }
-    this.layoutByHost = nextLayouts;
-    this.groups = nextGroups;
-    this.activeGroupByHost = nextActiveGroup;
-    this.tunnelsOpen =
-      typeof layout.tunnelsOpen === "boolean"
-        ? layout.tunnelsOpen
-        : layout.activeByHost?.[this.selected] === TUNNELS_TAB;
+    this.tabs = saved.tabs;
+    this.activeByHost = saved.activeByHost;
 
     if (!this.tabs.some((t) => t.host === this.selected)) this.selectHost(this.selected);
   }

@@ -1,112 +1,47 @@
 <script lang="ts">
-  import { app, type TabInfo } from "../lib/app.svelte";
-  import { detectDropZone, type DropZone } from "../lib/layout";
+  import { app } from "../lib/app.svelte";
+  import { detectDropZone, listPanes } from "../lib/layout";
   import Icon from "./Icon.svelte";
 
-  let { groupId, compact = false }: { groupId: string; compact?: boolean } = $props();
-
-  const group = $derived(app.groups[groupId]);
-  const tabs = $derived.by((): TabInfo[] => {
-    if (!group) return [];
-    const map = new Map(app.tabs.map((t) => [t.id, t]));
-    return group.tabIds.map((id) => map.get(id)).filter((t): t is TabInfo => Boolean(t));
-  });
-
   const DRAG_THRESHOLD = 4;
+  let stripEl: HTMLElement | undefined = $state();
   let swallowClick = false;
 
-  function hitTest(clientX: number, clientY: number): {
-    targetGroupId: string | null;
-    zone: DropZone | null;
-    insertIndex: number | null;
-  } {
-    // 1. Check if pointer is over any group's tab strip (for reorder / merge at index).
-    const strips = document.querySelectorAll<HTMLElement>("[data-strip-group]");
-    for (const el of strips) {
-      const r = el.getBoundingClientRect();
-      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-        const targetGroupId = el.dataset.stripGroup ?? null;
-        if (!targetGroupId) continue;
-        const tabEls = [...el.querySelectorAll<HTMLElement>(".tab")];
-        let insertIndex = tabEls.length;
-        for (const [i, tabEl] of tabEls.entries()) {
-          const tr = tabEl.getBoundingClientRect();
-          if (clientX < tr.left + tr.width / 2) {
-            insertIndex = i;
-            break;
-          }
+  /** Where a dragged tab would land: a bar slot, or the edge of a pane of the active tab. */
+  function hitTest(tabId: string, x: number, y: number) {
+    const bar = stripEl?.getBoundingClientRect();
+    if (bar && y >= bar.top && y <= bar.bottom && x >= bar.left && x <= bar.right) {
+      const tabEls = [...stripEl!.querySelectorAll<HTMLElement>(".tab")];
+      let insertIndex = tabEls.length;
+      for (const [i, el] of tabEls.entries()) {
+        const r = el.getBoundingClientRect();
+        if (x < r.left + r.width / 2) {
+          insertIndex = i;
+          break;
         }
-        return { targetGroupId, zone: "center", insertIndex };
+      }
+      return { insertIndex, pane: null, zone: null };
+    }
+    const active = app.activeTab;
+    // A tab can join another tab of the same host, not itself.
+    if (active && active.id !== tabId) {
+      for (const id of listPanes(active.layout)) {
+        const el = document.querySelector<HTMLElement>(`[data-pane="${id}"]`);
+        const r = el?.getBoundingClientRect();
+        if (r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+          return { insertIndex: null, pane: id, zone: detectDropZone(r, x, y) };
+        }
       }
     }
-
-    // 2. Otherwise check if pointer is over any group's terminal body (5-zone split/merge).
-    const bodies = document.querySelectorAll<HTMLElement>("[data-drop-group]");
-    for (const el of bodies) {
-      const r = el.getBoundingClientRect();
-      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-        const targetGroupId = el.dataset.dropGroup ?? null;
-        if (!targetGroupId) continue;
-        return { targetGroupId, zone: detectDropZone(r, clientX, clientY), insertIndex: null };
-      }
-    }
-
-    return { targetGroupId: null, zone: null, insertIndex: null };
+    return { insertIndex: null, pane: null, zone: null };
   }
 
-  function onTabPointerDown(e: PointerEvent, tabId: string) {
+  function onPointerDown(e: PointerEvent, tabId: string) {
     if (e.pointerType !== "mouse" || e.button !== 0) return;
     if ((e.target as HTMLElement | null)?.closest(".close")) return;
-
     const startX = e.clientX;
     const startY = e.clientY;
     let active = false;
-    let cancelled = false;
-
-    const onKey = (ke: KeyboardEvent) => {
-      if (ke.key !== "Escape") return;
-      ke.preventDefault();
-      ke.stopPropagation();
-      cancelled = true;
-      app.tabDrag = null;
-      cleanup();
-    };
-
-    const onMove = (me: PointerEvent) => {
-      if (cancelled) return;
-      if (!(me.buttons & 1)) {
-        cleanup();
-        app.tabDrag = null;
-        return;
-      }
-      if (!active) {
-        if (Math.hypot(me.clientX - startX, me.clientY - startY) < DRAG_THRESHOLD) return;
-        active = true;
-        window.addEventListener("keydown", onKey, true);
-      }
-      const hit = hitTest(me.clientX, me.clientY);
-      app.tabDrag = {
-        tabId,
-        fromGroupId: groupId,
-        x: me.clientX,
-        y: me.clientY,
-        targetGroupId: hit.targetGroupId,
-        zone: hit.zone,
-        insertIndex: hit.insertIndex,
-      };
-    };
-
-    const onUp = () => {
-      const drag = app.tabDrag;
-      app.tabDrag = null;
-      cleanup();
-      if (!active) return;
-      swallowClick = true;
-      setTimeout(() => (swallowClick = false), 0);
-      if (!cancelled && drag?.targetGroupId && drag.zone) {
-        app.moveTabByDrop(drag.tabId, drag.fromGroupId, drag.targetGroupId, drag.zone, drag.insertIndex);
-      }
-    };
 
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
@@ -114,7 +49,36 @@
       window.removeEventListener("pointercancel", onUp);
       window.removeEventListener("keydown", onKey, true);
     };
-
+    const onKey = (ke: KeyboardEvent) => {
+      if (ke.key !== "Escape") return;
+      ke.preventDefault();
+      ke.stopPropagation();
+      app.tabDrag = null;
+      cleanup();
+    };
+    const onMove = (me: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) < DRAG_THRESHOLD) return;
+        active = true;
+        window.addEventListener("keydown", onKey, true);
+      }
+      app.tabDrag = { tabId, x: me.clientX, y: me.clientY, ...hitTest(tabId, me.clientX, me.clientY) };
+    };
+    const onUp = () => {
+      const drag = app.tabDrag;
+      app.tabDrag = null;
+      cleanup();
+      if (!active) return;
+      swallowClick = true;
+      setTimeout(() => (swallowClick = false), 0);
+      if (!drag) return;
+      if (drag.insertIndex !== null) {
+        const from = app.hostTabs.findIndex((t) => t.id === tabId);
+        app.moveTab(tabId, drag.insertIndex > from ? drag.insertIndex - 1 : drag.insertIndex);
+      } else if (drag.pane && drag.zone) {
+        app.mergeTab(tabId, drag.pane, drag.zone);
+      }
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -127,77 +91,63 @@
     e.stopPropagation();
   }
 
+  /** Insertion marker while reordering (none right next to the dragged tab: a no-op). */
   function dropClass(i: number): string {
     const drag = app.tabDrag;
-    if (!drag || drag.targetGroupId !== groupId || drag.insertIndex === null) return "";
+    if (drag?.insertIndex == null) return "";
+    const from = app.hostTabs.findIndex((t) => t.id === drag.tabId);
     const idx = drag.insertIndex;
-    const isSame = drag.fromGroupId === groupId;
-    const fromIdx = isSame ? tabs.findIndex((t) => t.id === drag.tabId) : -1;
-    // Skip no-op insertion markers right next to the dragged tab.
-    if (isSame && (idx === fromIdx || idx === fromIdx + 1)) return "";
+    if (idx === from || idx === from + 1) return "";
     if (idx === i) return "drop-before";
-    if (idx === tabs.length && i === tabs.length - 1) return "drop-after";
+    if (idx === app.hostTabs.length && i === idx - 1) return "drop-after";
     return "";
   }
 </script>
 
 <div
   class="strip"
-  class:compact
   role="tablist"
   tabindex="-1"
-  data-strip-group={groupId}
-  data-tauri-drag-region={!compact ? "" : undefined}
+  data-tauri-drag-region
+  bind:this={stripEl}
   onclickcapture={onClickCapture}
 >
-  {#each tabs as t, i (t.id)}
-    {@const isActive = !app.tunnelsOpen && group?.activeTabId === t.id}
-    {@const isGroupFocused = !app.isSplit || app.activeGroupId === groupId}
+  {#each app.hostTabs as tab, i (tab.id)}
+    {@const t = app.tabTerm(tab)}
+    {@const panes = listPanes(tab.layout).length}
     <div
       class="tab {dropClass(i)}"
-      class:active={isActive && isGroupFocused}
-      class:group-active={isActive && !isGroupFocused}
-      class:dragging={app.tabDrag?.tabId === t.id}
+      class:active={app.active === tab.id}
+      class:dragging={app.tabDrag?.tabId === tab.id}
       role="tab"
       tabindex="0"
-      aria-selected={isActive}
-      onpointerdown={(e) => onTabPointerDown(e, t.id)}
-      onclick={() => app.activate(t.id, groupId)}
-      onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), app.activate(t.id, groupId))}
-      onauxclick={(e) => e.button === 1 && app.closeTab(t.id)}
-      title={[t.proc, t.cwd, t.title].filter(Boolean).join(" — ")}
+      aria-selected={app.active === tab.id}
+      onpointerdown={(e) => onPointerDown(e, tab.id)}
+      onclick={() => app.activate(tab.id)}
+      onkeydown={(e) => e.key === "Enter" && app.activate(tab.id)}
+      onauxclick={(e) => e.button === 1 && app.closeTab(tab.id)}
+      title={t ? [t.proc, t.cwd, t.title].filter(Boolean).join(" — ") : ""}
     >
-      <span
-        class="dot {app.hostConn[t.host]?.state === 'failed' && t.state === 'reconnecting' ? 'error' : t.state}"
-      ></span>
-      <span class="title">{app.tabLabel(t)}</span>
+      <span class="dot {app.tabState(tab)}"></span>
+      <span class="title">{app.tabLabel(tab)}</span>
+      {#if panes > 1}
+        <span class="panes" title="{panes} panes"><Icon name="splitH" size={12} />{panes}</span>
+      {/if}
       <button
         class="close"
         onclick={(e) => {
           e.stopPropagation();
-          app.closeTab(t.id);
+          app.closeTab(tab.id);
         }}
-        title="Close"
+        title={panes > 1 ? "Close tab and its panes" : "Close"}
       >
         <Icon name="close" size={12} />
       </button>
     </div>
   {/each}
-
-  <button class="icon-btn add" class:sm={compact} onclick={() => app.newTab(app.selected, groupId)} title="New terminal">
-    <Icon name="plus" size={compact ? 14 : 16} />
+  <button class="icon-btn add" onclick={() => app.newTab()} title="New terminal">
+    <Icon name="plus" />
   </button>
-
-  {#if compact}
-    <span class="spacer"></span>
-    <button
-      class="icon-btn sm"
-      onclick={(e) => app.splitTab(e.altKey ? "v" : "h", groupId)}
-      title="Split right (Alt+click: split down)"
-    >
-      <Icon name="splitH" size={13} />
-    </button>
-  {/if}
 </div>
 
 <style>
@@ -213,14 +163,6 @@
   }
   .strip::-webkit-scrollbar {
     display: none;
-  }
-  .strip.compact {
-    flex: none;
-    height: 36px;
-    padding: 0 6px;
-    gap: 4px;
-    border-bottom: 1px solid var(--line);
-    background: var(--glass-soft);
   }
   .tab {
     position: relative;
@@ -242,14 +184,6 @@
       color 0.15s,
       opacity 0.12s;
   }
-  .compact .tab {
-    height: 26px;
-    min-width: 76px;
-    flex: 0 1 170px;
-    padding: 0 4px 0 9px;
-    border-radius: 8px;
-    font-size: 12px;
-  }
   .tab:hover {
     background: var(--surface);
     border-color: color-mix(in srgb, var(--text) 14%, transparent);
@@ -260,15 +194,11 @@
     font-weight: 560;
     background: var(--glass-strong);
     border: 1px solid var(--glass-border);
+    /* A tight shadow: the scrolling strip clips anything past its vertical margin. */
     box-shadow:
       0 1px 2px rgba(15, 23, 42, 0.08),
       0 3px 8px rgba(15, 23, 42, 0.07),
       var(--glass-shine);
-  }
-  .tab.group-active {
-    color: var(--text);
-    background: var(--surface);
-    border-color: color-mix(in srgb, var(--text) 14%, transparent);
   }
   .tab.dragging {
     opacity: 0.45;
@@ -297,6 +227,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .panes {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--text-3);
+    font-size: 11px;
+    font-weight: 600;
+  }
   .close {
     display: grid;
     place-items: center;
@@ -307,14 +246,8 @@
     color: var(--text-3);
     transition: opacity 0.1s;
   }
-  .compact .close {
-    width: 18px;
-    height: 18px;
-    border-radius: 5px;
-  }
   .tab:hover .close,
-  .tab.active .close,
-  .tab.group-active .close {
+  .tab.active .close {
     opacity: 1;
   }
   .close:hover {
@@ -323,9 +256,5 @@
   }
   .add {
     flex: none;
-  }
-  .spacer {
-    flex: 1;
-    min-width: 4px;
   }
 </style>
