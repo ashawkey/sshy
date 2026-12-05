@@ -290,6 +290,12 @@ pub fn run() {
     fix_path_env();
 
     let app = tauri::Builder::default()
+        // Must be the first plugin. A second launch (e.g. from the launcher while
+        // sshy runs in the tray) would otherwise take the running tunnels for
+        // orphans and kill them; instead it just brings this window back.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app)
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(PtyManager::default())

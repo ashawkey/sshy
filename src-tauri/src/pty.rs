@@ -5,7 +5,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use tauri::ipc::Channel;
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,7 +32,10 @@ pub enum Target {
 
 struct Session {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Input for the session's writer thread. Writing to a pty blocks when the
+    /// program doesn't read (e.g. a big paste into a frozen ssh session), so it
+    /// never happens under the sessions lock or on the IPC thread.
+    input: mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
@@ -288,15 +291,26 @@ impl PtyManager {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let killer = child.clone_killer();
         let shell_pid = child.process_id();
+
+        // In order, one chunk at a time; ends when the session is dropped or
+        // the pty is gone.
+        let (input, queue) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for data in queue {
+                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
 
         self.sessions.lock().unwrap().insert(
             id.clone(),
             Session {
                 master: pair.master,
-                writer,
+                input,
                 killer,
             },
         );
@@ -358,13 +372,11 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Queue input for the session (never blocks; see `Session::input`).
     pub fn write(&self, id: &str, data: &[u8]) -> Result<(), String> {
-        let mut map = self.sessions.lock().unwrap();
-        let s = map.get_mut(id).ok_or("no such session")?;
-        s.writer
-            .write_all(data)
-            .and_then(|_| s.writer.flush())
-            .map_err(|e| e.to_string())
+        let map = self.sessions.lock().unwrap();
+        let s = map.get(id).ok_or("no such session")?;
+        s.input.send(data.to_vec()).map_err(|_| "session closed".to_string())
     }
 
     /// Poll the terminal's foreground process group and report whenever it
@@ -493,5 +505,47 @@ mod tests {
         b.push(0xA0);
         assert_eq!(decode_utf8(&mut b), "你");
         assert!(b.is_empty());
+    }
+
+    /// A program that never reads its input must not block writes (a big
+    /// paste into a frozen session) or other calls on the manager.
+    #[cfg(unix)]
+    #[test]
+    fn write_to_unread_pty_does_not_block() {
+        use super::{PtyManager, Session};
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::time::{Duration, Instant};
+
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .unwrap();
+        let mut sleep = CommandBuilder::new("sleep");
+        sleep.arg("30");
+        let mut child = pair.slave.spawn_command(sleep).unwrap();
+        drop(pair.slave);
+        let mut writer = pair.master.take_writer().unwrap();
+        let (input, queue) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for data in queue {
+                if std::io::Write::write_all(&mut writer, &data).is_err() {
+                    break;
+                }
+            }
+        });
+        let ptys = PtyManager::default();
+        let killer = child.clone_killer();
+        ptys.sessions
+            .lock()
+            .unwrap()
+            .insert("t".into(), Session { master: pair.master, input, killer });
+
+        let start = Instant::now();
+        let paste = vec![b'x'; 1 << 20];
+        ptys.write("t", &paste).unwrap();
+        ptys.write("t", b"more").unwrap();
+        ptys.resize("t", 100, 30).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        ptys.kill("t");
+        let _ = child.wait();
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -222,6 +222,44 @@ mod win_job {
     }
 }
 
+/// Call `f` with each non-empty line of a child's output until EOF. Bytes are
+/// decoded lossily: stopping at invalid UTF-8 would close the pipe, and the
+/// child's next write would kill it with SIGPIPE.
+fn for_each_line(stream: impl std::io::Read, mut f: impl FnMut(String)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end();
+                if !line.is_empty() {
+                    f(line.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Read the saved definitions. A file that doesn't parse (truncated, or from a
+/// newer version) is moved to `tunnels.json.bad` rather than being replaced
+/// by the next save, so its definitions can still be recovered.
+fn load_defs(path: &Path) -> Vec<TunnelDef> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    match serde_json::from_str(&text) {
+        Ok(defs) => defs,
+        Err(e) => {
+            eprintln!("sshy: {} is unreadable ({e}); moved to .bad", path.display());
+            let _ = std::fs::rename(path, path.with_extension("json.bad"));
+            Vec::new()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PidEntry {
     pid: u32,
@@ -315,12 +353,17 @@ fn is_ssh(program: &str) -> bool {
 /// Make an ssh invocation suitable for supervision: drop `-f` (we must own
 /// the process), ensure `-N` when there is no remote command, and add
 /// keep-alive / fail-fast options unless the user set them explicitly.
+///
+/// Like OpenSSH, options may also follow the destination (`ssh host -fN -L …`):
+/// they are read until the first other argument, which starts the remote
+/// command. After `--` nothing more is an option.
 fn normalize_ssh(args: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut user_opts: Vec<String> = Vec::new();
     let mut has_n = false;
     let mut dest_seen = false;
     let mut has_remote_cmd = false;
+    let mut opts_done = false;
     let mut expect_value: Option<char> = None;
 
     for a in args {
@@ -331,12 +374,16 @@ fn normalize_ssh(args: Vec<String>) -> Vec<String> {
             out.push(a);
             continue;
         }
-        if dest_seen {
-            has_remote_cmd = true;
+        if has_remote_cmd {
             out.push(a);
             continue;
         }
-        if a.len() > 1 && a.starts_with('-') && a != "--" {
+        if !opts_done && a == "--" {
+            opts_done = true;
+            out.push(a);
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a.starts_with('-') {
             let mut cluster = String::from("-");
             let chars: Vec<char> = a[1..].chars().collect();
             let mut i = 0;
@@ -372,7 +419,11 @@ fn normalize_ssh(args: Vec<String>) -> Vec<String> {
             }
             continue;
         }
-        dest_seen = a != "--" || dest_seen;
+        // The first other argument is the destination, the next one starts the command.
+        if dest_seen {
+            has_remote_cmd = true;
+        }
+        dest_seen = true;
         out.push(a);
     }
 
@@ -529,10 +580,7 @@ fn probe_addr(def: &TunnelDef) -> Option<SocketAddr> {
 
 impl TunnelManager {
     pub fn new(app: AppHandle, path: PathBuf) -> Self {
-        let defs: Vec<TunnelDef> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let defs = load_defs(&path);
         let mut rt = HashMap::new();
         for d in &defs {
             rt.insert(d.id.clone(), Runtime::new(&d.id));
@@ -985,12 +1033,7 @@ impl TunnelManager {
                         let this = self.clone();
                         let id = id.clone();
                         std::thread::spawn(move || {
-                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                                let line = line.trim_end().to_string();
-                                if !line.is_empty() {
-                                    this.log_stderr(&id, run, line);
-                                }
-                            }
+                            for_each_line(stderr, |line| this.log_stderr(&id, run, line));
                         });
                     }
                     // stdout only goes to the log (local programs print there);
@@ -999,12 +1042,7 @@ impl TunnelManager {
                         let this = self.clone();
                         let id = id.clone();
                         std::thread::spawn(move || {
-                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                                let line = line.trim_end().to_string();
-                                if !line.is_empty() {
-                                    this.log(&id, line);
-                                }
-                            }
+                            for_each_line(stdout, |line| this.log(&id, line));
                         });
                     }
                     let stale = {
@@ -1192,6 +1230,49 @@ mod tests {
         assert!(!out.contains(&"-fND".to_string()));
         assert!(out.ends_with(&s(&["-ND", "1080", "-o", "BatchMode=no", "gpu"])));
         assert!(!out.contains(&"BatchMode=yes".to_string()));
+        assert!(!out.contains(&"-N".to_string()));
+    }
+
+    #[test]
+    fn reads_lines_past_invalid_utf8() {
+        let mut lines = Vec::new();
+        let input: &[u8] = b"ok\n\xff\xfebad \xe4\xbd\xa0\r\n\nlast";
+        for_each_line(input, |l| lines.push(l));
+        assert_eq!(lines, vec!["ok", "\u{fffd}\u{fffd}bad 你", "last"]);
+    }
+
+    #[test]
+    fn unreadable_defs_are_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("sshy-defs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tunnels.json");
+        std::fs::write(&path, "[{\"id\": \"a\", \"kind\": \"from-the-future\"}]").unwrap();
+        assert!(load_defs(&path).is_empty());
+        assert!(!path.exists());
+        assert!(dir.join("tunnels.json.bad").exists());
+        assert!(load_defs(&path).is_empty()); // missing file: nothing to load
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_after_the_destination() {
+        // OpenSSH reads these as options too: -f must still go, -N is kept.
+        let out = normalize_ssh(s(&["gpu", "-fN", "-L", "8080:localhost:80"]));
+        assert!(out.ends_with(&s(&["gpu", "-N", "-L", "8080:localhost:80"])));
+        assert_eq!(out.iter().filter(|a| *a == "-N").count(), 1);
+        // Without -N there is still no remote command, so -N is added.
+        let out = normalize_ssh(s(&["gpu", "-L", "1:a:2"]));
+        assert!(out.contains(&"-N".to_string()));
+        // Options set after the host count as the user's own.
+        let out = normalize_ssh(s(&["gpu", "-o", "ConnectTimeout=3", "-R", "9:b:9"]));
+        assert!(!out.contains(&"ConnectTimeout=10".to_string()));
+        // The command starts at the first non-option; its flags are its own.
+        let out = normalize_ssh(s(&["gpu", "-t", "tail", "-f", "log"]));
+        assert!(out.ends_with(&s(&["gpu", "-t", "tail", "-f", "log"])));
+        assert!(!out.contains(&"-N".to_string()));
+        // After `--` nothing is an option.
+        let out = normalize_ssh(s(&["gpu", "--", "-f"]));
+        assert!(out.ends_with(&s(&["gpu", "--", "-f"])));
         assert!(!out.contains(&"-N".to_string()));
     }
 

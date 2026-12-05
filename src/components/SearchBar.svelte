@@ -9,6 +9,8 @@
   let resultIndex = $state(-1);
   let resultCount = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
+  /** The query is not a valid regular expression (regex mode). */
+  let invalid = $state(false);
 
   const session = $derived(app.focused ? app.sessions.get(app.focused) : undefined);
 
@@ -37,27 +39,44 @@
     };
   });
 
+  /** Run a search; xterm's search throws on an invalid regular expression. */
+  function find(dir: "next" | "prev") {
+    const s = session;
+    if (!s || !query) return;
+    const opts = { caseSensitive, regex };
+    try {
+      if (dir === "next") s.findNext(query, opts);
+      else s.findPrevious(query, opts);
+      invalid = false;
+    } catch {
+      invalid = true;
+      s.clearSearch();
+      resultIndex = -1;
+      resultCount = 0;
+    }
+  }
+
   // Re-run search whenever query, flags, or active tab changes.
   $effect(() => {
     const s = session;
-    const q = query;
-    const opts = { caseSensitive, regex };
+    void [query, caseSensitive, regex];
+    invalid = false;
     if (!s) return;
-    if (!q) {
+    if (!query) {
       s.clearSearch();
       resultIndex = -1;
       resultCount = 0;
       return;
     }
-    s.findNext(q, opts);
+    find("next");
   });
 
   function next() {
-    session?.findNext(query, { caseSensitive, regex });
+    find("next");
   }
 
   function prev() {
-    session?.findPrevious(query, { caseSensitive, regex });
+    find("prev");
   }
 
   function onKey(e: KeyboardEvent) {
@@ -74,6 +93,7 @@
 
   const counter = $derived.by(() => {
     if (!query) return "";
+    if (invalid) return "Invalid regex";
     if (resultCount === 0) return "No results";
     if (resultIndex < 0) return `${resultCount}`;
     return `${resultIndex + 1} / ${resultCount}`;
@@ -90,7 +110,7 @@
     onkeydown={onKey}
   />
   {#if counter}
-    <span class="count" class:empty={resultCount === 0}>{counter}</span>
+    <span class="count" class:empty={resultCount === 0 || invalid}>{counter}</span>
   {/if}
   <button
     type="button"

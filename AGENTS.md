@@ -75,19 +75,24 @@ per-spawn Tauri `Channel<PtyEvent>`:
   Linux, `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS).
 
 Each spawn gets a fresh id (`<tab>-<generation>`), so events from a killed pty can never reach a newer one.
+Input (`pty_write`) is queued to a per-session writer thread: a pty write blocks while the program doesn't
+read (a big paste into a frozen ssh session), and must not hold the sessions lock or the IPC thread.
 
 **`tunnels.rs` — tunnels / persistent commands** (the UI calls them "persistent commands"). A `TunnelDef`
 (`local` / `remote` / `dynamic` / `custom`, ports, bind address, `command`, `enabled`) is persisted in
-`tunnels.json`. A `custom` def may have an empty `host`: it is a local command (shown under "This computer";
+`tunnels.json` (one that doesn't parse is moved to `tunnels.json.bad` instead of being overwritten). A
+`custom` def may have an empty `host`: it is a local command (shown under "This computer";
 `{host}` is then rejected). `build_command` turns it into `(program, args)`; for
 ssh commands `normalize_ssh` parses ssh's flag clusters (options that take a value are listed in
-`SSH_ARG_OPTS`), drops `-f`, adds `-N` when there is no remote command, and injects
+`SSH_ARG_OPTS`; like OpenSSH it also reads options after the destination, up to the first other argument,
+which starts the remote command), drops `-f`, adds `-N` when there is no remote command, and injects
 `ExitOnForwardFailure=yes`, `ServerAliveInterval=10`, `ServerAliveCountMax=3`, `ConnectTimeout=10` and
 `BatchMode=yes` unless the user set them. `tunnel_preview` shows exactly this command.
 
 Each enabled tunnel has a supervisor thread:
 
-- spawns the process (stdin null; stdout and stderr go into a 200-line log, stderr's last line is the exit
+- spawns the process (stdin null; stdout and stderr go into a 200-line log, decoded lossily so invalid UTF-8
+  never closes the pipe; stderr's last line is the exit
   reason; `CREATE_NO_WINDOW` on Windows). On Unix it leads its own process group and `kill_child` sends the
   group SIGTERM first, so e.g. `npm run dev` doesn't leave its node child behind;
 - marks it `connecting`, then `running` once its local port accepts a TCP connection (or after 3 s when there
@@ -112,7 +117,9 @@ network (`uses_network`: a host is set or the program is ssh); local commands ke
 Orphan protection: on Linux children get `PR_SET_PDEATHSIG(SIGTERM)`; on all Unixes the pid and command line
 of every child go to `tunnel-pids.json`, and on startup any process whose pid *and* command line still match
 is killed (guards against pid reuse). A clean quit (`RunEvent::Exit`) kills all children and removes the file.
-Windows has no orphan cleanup yet (a Job object would be the way).
+On Windows children are assigned to a Job object with `KILL_ON_JOB_CLOSE`, so they die with sshy.
+This startup cleanup assumes one sshy at a time: `tauri-plugin-single-instance` (registered first in
+`lib.rs`) turns a second launch into "show the running window", which would otherwise kill the live tunnels.
 
 **`sshconfig.rs`.** Reads `~/.ssh/config` and `Include`d files (globs, `~`, paths relative to `~/.ssh`,
 depth-limited) and lists concrete `Host` aliases in file order, with `HostName`/`User`/`Port`/`ProxyJump`
@@ -284,8 +291,8 @@ in virtual time.
   `xdg-desktop-portal`; this is environmental, not sshy.
 - **Capabilities** — new window APIs need permissions in `capabilities/default.json` (e.g.
   `core:window:allow-destroy` is required because the close handler saves state first).
-- **Windows** — the code builds and is packaged in CI, but is not exercised by tests; tunnels have no orphan
-  cleanup there.
+- **Windows** — the code builds and is packaged in CI, but is not exercised by tests; stopping a tunnel only
+  ends its main process (the Job object cleans up the rest when sshy exits).
 
 ## Release process
 
