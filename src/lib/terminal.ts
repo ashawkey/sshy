@@ -7,10 +7,9 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import { api, Channel, type PtyEvent, type PtyTarget } from "./api";
 import { isDark } from "./theme";
-import { keySequence, osc52Text } from "./keys";
+import { ImeInputGuard, keySequence, osc52Text, safeWebUrl } from "./keys";
 import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
@@ -40,6 +39,8 @@ export interface SessionHooks {
   requestRetry(): void;
   /** Return true if the key event is an app shortcut (terminal must ignore it). */
   isAppShortcut(e: KeyboardEvent): boolean;
+  /** Right-click on the terminal: open the glass context menu at `(x, y)`. */
+  onContextMenu(req: { x: number; y: number; link: string | null }): void;
 }
 
 // A connection that has stayed up this long is considered working (ssh's
@@ -130,21 +131,6 @@ export function historyKey(id: string) {
   return `history/${id}.txt`;
 }
 
-// Windows/Linux right-click menu. The webview's own one labels Copy/Paste
-// Ctrl+C/V, which in a terminal are interrupt and a literal ^V. One native
-// menu is shared by all terminals; its actions go to the one that opened it.
-let contextMenu: Promise<{ menu: Menu; copy: MenuItem }> | null = null;
-let menuTarget: TermSession | null = null;
-
-function terminalMenu() {
-  contextMenu ??= (async () => {
-    const copy = await MenuItem.new({ text: "Copy", accelerator: "Ctrl+Shift+C", action: () => menuTarget?.copy() });
-    const paste = await MenuItem.new({ text: "Paste", accelerator: "Ctrl+Shift+V", action: () => menuTarget?.paste() });
-    return { menu: await Menu.new({ items: [copy, paste] }), copy };
-  })();
-  return contextMenu;
-}
-
 export class TermSession {
   readonly el: HTMLDivElement;
   readonly term: Terminal;
@@ -170,6 +156,9 @@ export class TermSession {
   private lastCwd = "";
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObs: ResizeObserver;
+  private imeGuard: ImeInputGuard;
+  private hoveredLink: string | null = null;
+  private linkTip: HTMLDivElement;
   /** Last size sent to the pty, to skip redundant resizes. */
   private sentSize = "";
   /** A program other than the shell owns the terminal (local shells only). */
@@ -192,6 +181,9 @@ export class TermSession {
   ) {
     this.el = document.createElement("div");
     this.el.className = "xterm-host";
+    this.linkTip = document.createElement("div");
+    this.linkTip.className = "term-link-tip";
+    this.el.appendChild(this.linkTip);
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono").trim();
     this.term = new Terminal({
       // The Unicode 11 width table is a proposed API.
@@ -202,6 +194,15 @@ export class TermSession {
       cursorBlink: true,
       scrollback: 10000,
       macOptionIsMeta: true,
+      // OSC 8 hyperlinks (used by Markdown renderers, Claude Code, git, …).
+      // Without `linkHandler`, xterm falls back to `confirm()` + `window.open()`,
+      // which WKWebView blocks silently. Leaving `allowNonHttpProtocols` unset
+      // restricts activation to http(s) links.
+      linkHandler: {
+        activate: (e, uri) => this.openLink(e, uri),
+        hover: (e, uri) => this.hoverLink(e, uri),
+        leave: () => this.leaveLink(),
+      },
       theme: terminalTheme(),
     });
     this.term.loadAddon(this.fit);
@@ -211,9 +212,22 @@ export class TermSession {
     // Unicode 6 table misplaces the cursor after them.
     this.term.loadAddon(new Unicode11Addon());
     this.term.unicode.activeVersion = "11";
-    this.term.loadAddon(new WebLinksAddon((_e, uri) => void openUrl(uri)));
+    this.term.loadAddon(
+      new WebLinksAddon((e, uri) => this.openLink(e, uri), {
+        hover: (e, uri) => this.hoverLink(e, uri),
+        leave: () => this.leaveLink(),
+      }),
+    );
 
-    this.term.onData((d) => this.onInput(d));
+    this.imeGuard = new ImeInputGuard((d) => {
+      if (this.disposed) return;
+      this.term.scrollToBottom();
+      this.onInput(d);
+    });
+    this.term.onData((d) => {
+      this.imeGuard.onXtermData(d);
+      this.onInput(d);
+    });
     this.term.onBinary((d) => this.onBinary(d));
     this.term.onTitleChange((t) => this.hooks.onTitle(t));
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
@@ -240,22 +254,61 @@ export class TermSession {
       return true;
     });
 
-    if (!isMac) this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
+    this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
+    this.el.addEventListener("mouseleave", () => this.leaveLink());
 
     this.resizeObs = new ResizeObserver(() => this.scheduleFit());
     this.resizeObs.observe(this.el);
   }
 
+  private openLink(e: MouseEvent, uri: string) {
+    // xterm's Linkifier fires `activate` on any mouseup inside a link, even
+    // right-clicks or drag selections.
+    if (e.button !== 0 || this.term.hasSelection()) return;
+    const url = safeWebUrl(uri);
+    if (url) void openUrl(url).catch(() => {});
+  }
+
+  private hoverLink(e: MouseEvent, uri: string) {
+    const url = safeWebUrl(uri);
+    this.hoveredLink = url;
+    if (!url) {
+      this.leaveLink();
+      return;
+    }
+    const rect = this.el.getBoundingClientRect();
+    this.linkTip.textContent = url;
+    this.linkTip.classList.toggle("top", e.clientY > rect.bottom - 44);
+    this.linkTip.classList.add("show");
+  }
+
+  private leaveLink() {
+    this.hoveredLink = null;
+    this.linkTip.classList.remove("show");
+  }
+
   private showMenu(e: MouseEvent) {
     e.preventDefault();
-    menuTarget = this;
-    const hasSelection = this.term.hasSelection();
-    void terminalMenu()
-      .then(async ({ menu, copy }) => {
-        await copy.setEnabled(hasSelection);
-        await menu.popup();
-      })
-      .catch(() => {});
+    this.hooks.onContextMenu({ x: e.clientX, y: e.clientY, link: this.hoveredLink });
+  }
+
+  /** Copy arbitrary text (e.g. a hovered link URL) to the system clipboard. */
+  copyText(text: string) {
+    if (text) void writeText(text).catch(() => {});
+    this.term.focus();
+  }
+
+  /** Open a validated web link in the system browser. */
+  openLinkUrl(uri: string) {
+    const url = safeWebUrl(uri);
+    if (url) void openUrl(url).catch(() => {});
+    this.term.focus();
+  }
+
+  /** Clear scrollback and screen. */
+  clear() {
+    this.term.clear();
+    this.term.focus();
   }
 
   /** Copy the selection to the system clipboard. */
@@ -283,10 +336,42 @@ export class TermSession {
     if (this.opened) return;
     this.term.open(this.el);
     this.opened = true;
+    this.attachImeGuard();
     if (this.visible) this.enableWebgl();
     // Glyph metrics can change once the monospace font finishes loading.
     document.fonts?.ready.then(() => this.scheduleFit()).catch(() => {});
     this.scheduleFit();
+  }
+
+  /**
+   * Wire `ImeInputGuard` around xterm's hidden textarea. Capture listeners on
+   * `this.el` (strict ancestor of `textarea`) run before xterm's capture
+   * listeners on `textarea`; bubble listeners on `textarea` run after them.
+   */
+  private attachImeGuard() {
+    const ta = this.term.textarea;
+    if (!ta) return;
+    const g = this.imeGuard;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.target === ta) g.beforeKey();
+    };
+    const onKeyBubble = (e: KeyboardEvent) => g.afterKey(e.defaultPrevented);
+    const onInputCapture = (e: Event) => {
+      if (e.target === ta) g.beforeInput();
+    };
+    const onInputBubble = (e: Event) => {
+      if (this.term.options.screenReaderMode) return;
+      g.afterInput(e as InputEvent);
+    };
+    this.el.addEventListener("keydown", onKeyCapture, true);
+    this.el.addEventListener("keypress", onKeyCapture, true);
+    this.el.addEventListener("input", onInputCapture, true);
+    ta.addEventListener("keydown", onKeyBubble);
+    ta.addEventListener("keypress", onKeyBubble);
+    ta.addEventListener("keyup", () => g.onKeyUp());
+    ta.addEventListener("input", onInputBubble);
+    ta.addEventListener("compositionstart", () => g.onCompositionStart());
+    ta.addEventListener("compositionend", () => g.onCompositionEnd());
   }
 
   private enableWebgl() {
@@ -670,6 +755,8 @@ export class TermSession {
     this.gen++;
     for (const t of [this.healthyTimer, this.resizeTimer, this.cmdTimer, this.promptTimer]) if (t) clearTimeout(t);
     if (this.ptyId) void api.ptyKill(this.ptyId).catch(() => {});
+    this.leaveLink();
+    this.imeGuard.dispose();
     this.disableWebgl();
     this.resizeObs.disconnect();
     this.term.dispose();

@@ -67,6 +67,12 @@ mockIPC((cmd, args) => {
     case "plugin:window|request_user_attention":
       (window.__icon ||= []).push(`${cmd.split("|")[1]}:${JSON.stringify(args.value ?? null)}`);
       return null;
+    case "plugin:opener|open_url":
+      (window.__opened ||= []).push(args.url);
+      return null;
+    case "plugin:clipboard-manager|write_text":
+      (window.__copied ||= []).push(args.text);
+      return null;
     case "plugin:window|is_focused": return false;
     default: return null;
   }
@@ -106,6 +112,163 @@ if (q.get("test") === "keys") setTimeout(async () => {
   press("ArrowLeft", { metaKey: true }); res.vim_cmdLeft = take();
   press("ArrowRight", { metaKey: true }); res.vim_cmdRight = take();
   const out = document.createElement("pre"); out.id = "keytest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
+if (q.get("test") === "ime") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ta = document.querySelector('.slot[style*="block"] .xterm-helper-textarea');
+  const take = () => { const w = window.__writes || []; window.__writes = []; return w; };
+  const key = (type, init) => ta.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }));
+  const ins = (data) => {
+    ta.value += data;
+    ta.dispatchEvent(new InputEvent("input", { inputType: "insertText", data, isComposing: false, bubbles: true, composed: true }));
+  };
+  take();
+  // 1. WebKit Chinese IME Shift+/ -> "？" (input arrives BEFORE keydown 229 while Shift holds _keyDownSeen=true)
+  key("keydown", { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+  ins("？");
+  key("keydown", { key: "Process", code: "Slash", keyCode: 229, shiftKey: true });
+  await sleep(30);
+  key("keyup", { key: "/", code: "Slash", keyCode: 191, shiftKey: true });
+  key("keyup", { key: "Shift", code: "ShiftLeft", keyCode: 16 });
+  const webkitShiftPunct = take();
+
+  // 2. WebKit Chinese IME rollover Shift+9 ("（") then Shift+0 ("）") before releasing 9
+  key("keydown", { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+  ins("（");
+  key("keydown", { key: "Process", code: "Digit9", keyCode: 229, shiftKey: true });
+  await sleep(30);
+  ins("）");
+  key("keydown", { key: "Process", code: "Digit0", keyCode: 229, shiftKey: true });
+  await sleep(30);
+  key("keyup", { key: "9", code: "Digit9", keyCode: 57, shiftKey: true });
+  key("keyup", { key: "0", code: "Digit0", keyCode: 48, shiftKey: true });
+  key("keyup", { key: "Shift", code: "ShiftLeft", keyCode: 16 });
+  const webkitRollover = take();
+
+  // 3. WebKit non-Shift Chinese punctuation (",") — delivered synchronously by xterm's _inputEvent
+  ins("，");
+  key("keydown", { key: "Process", code: "Comma", keyCode: 229 });
+  await sleep(30);
+  key("keyup", { key: ",", code: "Comma", keyCode: 188 });
+  const webkitPlainPunct = take();
+
+  // 4. English Shift+A (A-Z keypress hack, no preventDefault so input follows) — must NOT duplicate
+  key("keydown", { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+  key("keydown", { key: "A", code: "KeyA", keyCode: 65, shiftKey: true });
+  key("keypress", { key: "A", code: "KeyA", keyCode: 65, charCode: 65, which: 65, shiftKey: true });
+  ins("A");
+  await sleep(30);
+  key("keyup", { key: "A", code: "KeyA", keyCode: 65, shiftKey: true });
+  key("keyup", { key: "Shift", code: "ShiftLeft", keyCode: 16 });
+  const englishUpperA = take();
+
+  // 5. Chrome order (keydown 229 BEFORE input) — xterm textarea-diff emits, guard must NOT duplicate
+  key("keydown", { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+  key("keydown", { key: "Process", code: "Digit1", keyCode: 229, shiftKey: true });
+  ins("！");
+  await sleep(30);
+  key("keyup", { key: "1", code: "Digit1", keyCode: 49, shiftKey: true });
+  key("keyup", { key: "Shift", code: "ShiftLeft", keyCode: 16 });
+  const chromeOrder = take();
+
+  const out = document.createElement("pre"); out.id = "imetest";
+  out.textContent = JSON.stringify({ webkitShiftPunct, webkitRollover, webkitPlainPunct, englishUpperA, chromeOrder });
+  document.body.appendChild(out);
+}, 1500);
+if (q.get("test") === "links") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const s1 = window.__app.sessions.get("t1");
+  s1.term.reset();
+  s1.term.write(
+    "\x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\n" +
+    "\x1b]8;;file:///tmp/demo.txt\x07demo.txt\x1b]8;;\x07\r\n" +
+    "see [site](https://example.com/plain)\r\n"
+  );
+  await sleep(150);
+  const screen = document.querySelector('.slot[style*="block"] .xterm-screen');
+  const tip = document.querySelector('.slot[style*="block"] .term-link-tip');
+  const r = screen.getBoundingClientRect();
+  const cw = r.width / s1.term.cols;
+  const ch = r.height / s1.term.rows;
+  const pt = (col, row) => ({ clientX: r.left + (col + 0.5) * cw, clientY: r.top + (row + 0.5) * ch });
+  const move = (col, row) => screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, ...pt(col, row) }));
+  const click = (col, row, button = 0) => {
+    const p = pt(col, row);
+    screen.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button, ...p }));
+    screen.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button, ...p }));
+  };
+  window.__opened = [];
+  // Row 0: OSC 8 web link ("Example Docs" -> https://example.com/docs)
+  move(3, 0); await sleep(50);
+  const oscTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(3, 0, 2); await sleep(30); // right-click must NOT open
+  const afterRightClick = [...window.__opened];
+  click(3, 0, 0); await sleep(30); // left-click opens
+  const afterOscClick = [...window.__opened];
+  // Row 1: OSC 8 file:// link must NOT open or show tip
+  move(3, 1); await sleep(50);
+  const fileTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(3, 1, 0); await sleep(30);
+  const afterFileClick = [...window.__opened];
+  // Row 2: plain Markdown URL ("see [site](https://example.com/plain)")
+  move(15, 2); await sleep(50);
+  const plainTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(15, 2, 0); await sleep(30);
+  const afterPlainClick = [...window.__opened];
+  // Move to empty area -> tip hides
+  move(3, 5); await sleep(50);
+  const tipAfterLeave = tip.classList.contains("show");
+  const out = document.createElement("pre"); out.id = "linktest";
+  out.textContent = JSON.stringify({ oscTip, afterRightClick, afterOscClick, fileTip, afterFileClick, plainTip, afterPlainClick, tipAfterLeave });
+  document.body.appendChild(out);
+}, 1500);
+if (q.get("menu")) setTimeout(() => {
+  const link = q.get("menu") === "link" ? "https://github.com/xtermjs/xterm.js/issues/5887" : null;
+  window.__app.contextMenu = { termId: "t1", x: 520, y: 240, link };
+}, 900);
+if (q.get("test") === "menu") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const s1 = window.__app.sessions.get("t1");
+  s1.term.reset();
+  s1.term.write("\x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\nplain text\r\n");
+  await sleep(150);
+  const host = document.querySelector('.slot[style*="block"] .xterm-host');
+  const screen = host.querySelector(".xterm-screen");
+  const r = screen.getBoundingClientRect();
+  const cw = r.width / s1.term.cols;
+  const ch = r.height / s1.term.rows;
+  // 1. Right-click on plain area (no link, no selection)
+  host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left + 80, clientY: r.top + 80 }));
+  await sleep(60);
+  const plainItems = [...document.querySelectorAll(".ctx-menu .item")].map((b) => ({
+    label: b.querySelector(".label")?.textContent,
+    kbd: b.querySelector(".kbd")?.textContent ?? null,
+    disabled: b.disabled,
+  }));
+  // Escape dismisses
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await sleep(40);
+  const closedByEsc = !document.querySelector(".ctx-menu");
+  // 2. Hover OSC 8 link and right-click it -> Copy Link works
+  const lx = r.left + 3.5 * cw, ly = r.top + 0.5 * ch;
+  screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: lx, clientY: ly }));
+  await sleep(50);
+  host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: lx, clientY: ly }));
+  await sleep(60);
+  const urlHead = document.querySelector(".ctx-menu .url-head")?.textContent ?? null;
+  window.__copied = [];
+  [...document.querySelectorAll(".ctx-menu .item")].find((b) => b.querySelector(".label")?.textContent === "Copy Link")?.click();
+  await sleep(40);
+  const copied = [...window.__copied];
+  const closedAfterAction = !document.querySelector(".ctx-menu");
+  // 3. Clamp near bottom-right corner
+  host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: window.innerWidth - 5, clientY: window.innerHeight - 5 }));
+  await sleep(60);
+  const mr = document.querySelector(".ctx-menu").getBoundingClientRect();
+  const clamped = mr.right <= window.innerWidth - 7 && mr.bottom <= window.innerHeight - 7;
+  const out = document.createElement("pre"); out.id = "menutest";
+  out.textContent = JSON.stringify({ plainItems, closedByEsc, urlHead, copied, closedAfterAction, clamped });
+  document.body.appendChild(out);
 }, 1500);
 if (q.get("test") === "drag") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

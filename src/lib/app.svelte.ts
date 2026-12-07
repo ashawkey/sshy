@@ -85,6 +85,13 @@ export interface TabDrag {
   zone: DropZone | null;
 }
 
+export interface TerminalContextMenu {
+  termId: string;
+  x: number;
+  y: number;
+  link: string | null;
+}
+
 interface SavedLayout {
   selected: string;
   /** User's drag-and-drop order of ssh hosts (names). */
@@ -193,6 +200,8 @@ class AppState {
   searchOpen = $state(false);
   /** Quick switcher modal (Mod+K). */
   quickSwitchOpen = $state(false);
+  /** Glass right-click context menu for a terminal pane (null = closed). */
+  contextMenu = $state<TerminalContextMenu | null>(null);
   ready = $state(false);
   theme = $state<ThemeChoice>(loadTheme());
   /** Terminal font size (px), shared by all tabs. */
@@ -284,6 +293,10 @@ class AppState {
     this.persistLayout();
   }
 
+  closeContextMenu() {
+    this.contextMenu = null;
+  }
+
   openSearch() {
     if (!this.focused) return;
     this.quickSwitchOpen = false;
@@ -356,6 +369,9 @@ class AppState {
       onHealthy: () => this.hostHealthy(term.host),
       requestRetry: () => this.reconnectHost(term.host),
       isAppShortcut: (e) => matchShortcut(e) !== null,
+      onContextMenu: (req) => {
+        this.contextMenu = { termId: term.id, ...req };
+      },
     }, this.fontSize);
     s.workdir = term.workdir ?? null;
     this.sessions.set(term.id, s);
@@ -397,6 +413,7 @@ class AppState {
   }
 
   private disposeTerm(id: string) {
+    if (this.contextMenu?.termId === id) this.contextMenu = null;
     this.sessions.get(id)?.dispose();
     this.sessions.delete(id);
     void api.storeRemove(historyKey(id)).catch(() => {});

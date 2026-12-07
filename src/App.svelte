@@ -6,6 +6,7 @@
   import TunnelsPanel from "./components/TunnelsPanel.svelte";
   import TunnelEditor from "./components/TunnelEditor.svelte";
   import QuickSwitcher from "./components/QuickSwitcher.svelte";
+  import ContextMenu from "./components/ContextMenu.svelte";
   import Panes from "./components/Panes.svelte";
 
   onMount(() => {
@@ -15,6 +16,7 @@
       const s = matchShortcut(e);
       if (!s) return;
       if (app.quickSwitchOpen && s !== "quickSwitch") return;
+      app.closeContextMenu();
       e.preventDefault();
       e.stopPropagation();
       app.runShortcut(s);
@@ -114,6 +116,9 @@
 {/if}
 {#if app.quickSwitchOpen}
   <QuickSwitcher />
+{/if}
+{#if app.contextMenu}
+  <ContextMenu menu={app.contextMenu} />
 {/if}
 {#if app.tabDrag && draggedTab}
   <div class="drag-ghost" style:left="{app.tabDrag.x + 12}px" style:top="{app.tabDrag.y + 12}px">

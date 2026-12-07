@@ -23,12 +23,12 @@ src/                        Svelte 5 frontend
   App.svelte                layout, terminal slots, connection/exit overlays, global shortcuts
   app.css                   design tokens (light/dark), glass surfaces, shared controls
   components/               Sidebar, TabBar + TabStrip, Panes, TunnelsPanel, TunnelEditor, SearchBar,
-                            QuickSwitcher, Icon
+                            QuickSwitcher, ContextMenu, Icon
   lib/api.ts                typed wrappers for every Tauri command
   lib/app.svelte.ts         app state (runes): tabs, panes, hosts, tunnels, layout persistence, host reconnects
   lib/layout.ts             split trees of a tab (panes, geometry, drop zones) and session restore
   lib/terminal.ts           TermSession: one xterm + its pty, keys, resize, history, titles
-  lib/keys.ts               key translation (macOS line editing, Shift+Enter) and OSC 52 parsing
+  lib/keys.ts               key translation (macOS line editing, Shift+Enter), OSC 52, WebKit IME guard
   lib/command.ts            ssh tab titles: command / prompt / cwd heuristics
   lib/order.ts              sidebar reordering helpers
   lib/theme.ts              system/light/dark choice and change notifications
@@ -157,8 +157,13 @@ tabs or re-splitting never re-creates a terminal. Only visible terminals hold a 
 
 **`TermSession`** (`lib/terminal.ts`), aligned with ene/web's terminal:
 
-- addons: fit, serialize, Unicode 11 (`allowProposedApi`), web links (opened via the opener plugin), WebGL
+- addons: fit, serialize, Unicode 11 (`allowProposedApi`), web links (`WebLinksAddon`), WebGL
   (falls back to the DOM renderer on failure or context loss);
+- web links (`http:`/`https:` via `safeWebUrl`) work for both plain URLs (`WebLinksAddon`) and OSC 8
+  hyperlinks (`Terminal` `linkHandler`, used by Markdown renderers / Claude Code / git; without `linkHandler`,
+  xterm falls back to `confirm()` + `window.open()`, which WKWebView blocks). Left-click without a selection
+  opens via the opener plugin; hovering shows a `.term-link-tip` URL preview; right-clicking opens the glass
+  `ContextMenu` with Open Link / Copy Link; non-HTTP links (`file://`) stay disabled;
 - opaque light/dark palettes; `watchTheme` swaps them live;
 - font size is global (`app.fontSize`, `localStorage` `sshy.fontSize`): `Ctrl` (`⌘` on macOS) + `=`/`-`/`0`
   are app shortcuts (`matchShortcut`), and `setFontSize` refits each terminal;
@@ -168,13 +173,20 @@ tabs or re-splitting never re-creates a terminal. Only visible terminals hold a 
   hence the cast;
 - restored scrollback is written with `replaying = true`; input is dropped until xterm has parsed it, so
   xterm's answers to queries in old output don't reach the shell;
-- copy/paste on Windows/Linux is Ctrl+Shift+C/V; right-click opens a native Tauri menu (Copy/Paste labelled
-  with those keys) instead of the webview's, which advertises Ctrl+C/V. macOS keeps ⌘C/V and the webview menu;
+- copy/paste on Windows/Linux is Ctrl+Shift+C/V (macOS keeps ⌘C/V). Right-click on all platforms opens the
+  liquid-glass `ContextMenu` (`Copy`, `Paste`, `Find`, `Split Right`, `Split Down`, `Clear`, plus `Open Link`
+  / `Copy Link` on hovered links) instead of macOS's browser/editing webview menu or raw OS popups;
 - OSC 52 writes go to the clipboard plugin (read requests are ignored); `onBinary` goes out through
   `pty_write_binary` as raw bytes;
 - `keySequence` (`lib/keys.ts`) handles keys xterm.js drops or encodes unhelpfully. Shift+Enter sends LF.
   On macOS: ⌘←/→ send Ctrl-A/Ctrl-E at a prompt but real Home/End sequences in the alternate screen
-  (respecting application-cursor mode); ⌘⌫ sends Ctrl-U; ⌥←/→ send ESC b / ESC f.
+  (respecting application-cursor mode); ⌘⌫ sends Ctrl-U; ⌥←/→ send ESC b / ESC f;
+- `ImeInputGuard` (`lib/keys.ts`) works around an xterm.js 6 + macOS WebKit (WKWebView / Safari) IME bug
+  (upstream `xtermjs/xterm.js#5887`, `#5374`): direct-commit CJK punctuation that needs Shift (`？`, `！`,
+  `（`, `）`, `：`, …) fires `input` (`insertText`, `composed=true`) *before* `keydown(229)` with no
+  `composition*`/`keypress`, so `keydown(Shift)` sets `_keyDownSeen = true`, causing xterm's `_inputEvent`
+  to drop it while `CompositionHelper._handleAnyTextareaChanges` sees an empty textarea diff. The guard
+  delivers `ev.data` on the next macrotask only when xterm emitted nothing via `keypress`/`_inputEvent`/timers.
 
 **Tab titles** — local tabs use the backend's foreground process name (VS Code behaviour). ssh tabs can't see
 the remote process, so `lib/command.ts` parses the line submitted with Enter (prompt up to `$ # % ❯ › »`, then
@@ -270,7 +282,7 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `history=1` | tab `t1` has saved scrollback |
 | `split=1` | `t1` and `t2` are panes of one tab |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
-| `test=keys` / `drag` / `title` / `input` / `zoom` / `split` | scripted checks that append JSON results to the DOM |
+| `test=keys` / `ime` / `links` / `menu` / `drag` / `title` / `input` / `zoom` / `split` | scripted checks that append JSON results to the DOM |
 | `report=<ms>` | dump host reconnect state, spawn timings, `app.problems` and app-icon calls after that time |
 
 Example: `google-chrome --headless=new --virtual-time-budget=100000 --dump-dom
@@ -285,6 +297,9 @@ in virtual time.
   (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`) picks crates that build with the toolchain in use.
 - **xterm 6** — `windowsMode` is untyped but functional (see above). Its built-in scrollbar is styled through
   the `scrollbarSlider*` theme keys. Synthetic `KeyboardEvent`s need `keyCode` for xterm to act on them.
+  On macOS WKWebView, direct-commit CJK IME punctuation with Shift (or key rollover) hits `_keyDownSeen`
+  gating in `_inputEvent` because WebKit fires `input` before `keydown(229)`; `ImeInputGuard` in
+  `src/lib/keys.ts` recovers these dropped `insertText` commits without touching xterm internals.
 - **WebGL** on machines without a GPU (VMs, remote X) runs in software. It works, but don't judge rendering
   performance there.
 - **Linux startup stall** — GTK's application registration waits up to 25 s on a broken

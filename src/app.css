@@ -361,3 +361,32 @@ textarea::placeholder {
 .xterm .xterm-scrollable-element > .shadow.top {
   box-shadow: none;
 }
+.term-link-tip {
+  position: absolute;
+  left: 4px;
+  bottom: 6px;
+  z-index: 6;
+  max-width: min(560px, calc(100% - 16px));
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--popover);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+.term-link-tip.top {
+  bottom: auto;
+  top: 4px;
+}
+.term-link-tip.show {
+  opacity: 1;
+}

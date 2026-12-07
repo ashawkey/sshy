@@ -82,3 +82,138 @@ export function osc52Text(data: string): string | null {
     return null;
   }
 }
+
+/** Return a normalized `http:`/`https:` URL suitable for `openUrl`, or null. */
+export function safeWebUrl(uri: string): string | null {
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+export interface InputEventLike {
+  inputType: string;
+  data: string | null;
+  isComposing: boolean;
+}
+
+/**
+ * Recovers direct-commit IME `insertText` input dropped by xterm.js 6 on
+ * macOS WebKit (WKWebView / Safari; upstream xtermjs/xterm.js#5887, #5374).
+ *
+ * Root cause: under a CJK IME, punctuation that commits directly without a
+ * composition session (e.g. Shift+/ → `？`, Shift+1 → `！`, Shift+9 → `（`,
+ * Shift+; → `：`, or rollover typing) triggers `input` (`inputType="insertText"`,
+ * `composed=true`, `isComposing=false`) *before* `keydown` (`keyCode=229`) on
+ * WebKit, with no `keypress` or `composition*` events:
+ *
+ *   1. Holding Shift fires `keydown(Shift)` and sets xterm's `_keyDownSeen = true`.
+ *   2. `input` arrives: xterm's `_inputEvent` checks `!ev.composed || !_keyDownSeen`,
+ *      so it drops the event.
+ *   3. `keydown(229)` arrives after the textarea already holds the new text, so
+ *      `CompositionHelper._handleAnyTextareaChanges` sees `oldValue === newValue`
+ *      and emits nothing.
+ *   4. Only after the punctuation key's `keyup` resets `_keyDownSeen = false`
+ *      does a second rapid press (while still holding Shift) pass `_inputEvent`.
+ *
+ * Fix: observe xterm's `onData` around `keydown`/`keypress`, `composition*`,
+ * and `input` on xterm's hidden textarea. When a non-composing `insertText`
+ * event produces no `onData` synchronously (via `_keyPress`/`_keyDown` or
+ * `_inputEvent`) and none in already-queued macrotasks (Chrome's `keydown(229)`
+ * textarea-diff path or `compositionend`), emit `ev.data` on the next macrotask.
+ */
+export class ImeInputGuard {
+  private xtermSeq = 0;
+  private lastXtermData = "";
+  private composing = false;
+  private seqBeforeKey = 0;
+  private keyEventData: string | null = null;
+  private seqBeforeInput = 0;
+  private timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly emit: (data: string) => void;
+  private readonly schedule: (fn: () => void) => ReturnType<typeof setTimeout>;
+  private readonly cancel: (id: ReturnType<typeof setTimeout>) => void;
+
+  constructor(
+    emit: (data: string) => void,
+    schedule: (fn: () => void) => ReturnType<typeof setTimeout> = (fn) => setTimeout(fn, 0),
+    cancel: (id: ReturnType<typeof setTimeout>) => void = (id) => clearTimeout(id),
+  ) {
+    this.emit = emit;
+    this.schedule = schedule;
+    this.cancel = cancel;
+  }
+
+  /** Call whenever xterm itself emits data (`term.onData`). */
+  onXtermData(data: string) {
+    this.xtermSeq++;
+    this.lastXtermData = data;
+  }
+
+  onCompositionStart() {
+    this.composing = true;
+    this.keyEventData = null;
+  }
+
+  onCompositionEnd() {
+    this.composing = false;
+  }
+
+  onKeyUp() {
+    this.keyEventData = null;
+  }
+
+  /** Capture phase (before xterm's `_keyDown` / `_keyPress`). */
+  beforeKey() {
+    this.seqBeforeKey = this.xtermSeq;
+    this.keyEventData = null;
+  }
+
+  /** Bubble phase (after xterm's `_keyDown` / `_keyPress`). */
+  afterKey(defaultPrevented: boolean) {
+    if (!defaultPrevented && this.xtermSeq > this.seqBeforeKey) {
+      this.keyEventData = this.lastXtermData;
+    }
+  }
+
+  /** Capture phase (before xterm's `_inputEvent`). */
+  beforeInput() {
+    this.seqBeforeInput = this.xtermSeq;
+  }
+
+  /** Bubble phase (after xterm's `_inputEvent`). */
+  afterInput(ev: InputEventLike) {
+    const data = ev.data;
+    if (ev.inputType !== "insertText" || !data || ev.isComposing || this.composing) {
+      this.keyEventData = null;
+      return;
+    }
+    // xterm's `_inputEvent` already delivered this event synchronously.
+    if (this.xtermSeq > this.seqBeforeInput) {
+      this.keyEventData = null;
+      return;
+    }
+    // xterm's `_keyPress` (e.g. A–Z or Space) or `_keyDown` just delivered this
+    // character without preventDefault, so the browser still fired `input`.
+    if (this.keyEventData === data) {
+      this.keyEventData = null;
+      return;
+    }
+    this.keyEventData = null;
+    const seqAtInput = this.xtermSeq;
+    const id = this.schedule(() => {
+      this.timers.delete(id);
+      if (this.composing || this.xtermSeq !== seqAtInput) return;
+      this.emit(data);
+    });
+    this.timers.add(id);
+  }
+
+  dispose() {
+    for (const id of this.timers) this.cancel(id);
+    this.timers.clear();
+  }
+}
