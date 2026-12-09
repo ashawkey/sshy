@@ -2,11 +2,11 @@
   import { onMount, tick } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { app, LOCAL } from "../lib/app.svelte";
-  import type { FileEntry } from "../lib/api";
-  import { sortEntries, type FilesView, type HostFiles, type SortKey } from "../lib/files.svelte";
+  import { files as filesApi, type FileEntry } from "../lib/api";
+  import { errText, sortEntries, type FilesView, type HostFiles, type SortKey } from "../lib/files.svelte";
   import { fileIcon, formatSize, formatTime } from "../lib/filetype";
   import { markRuns } from "../lib/fuzzy";
-  import { baseName, joinPath, parentPath, tildePath } from "../lib/paths";
+  import { baseName, isWindowsPath, joinPath, parentPath, tildePath } from "../lib/paths";
   import { entryMenu, openFile, upload } from "../lib/fileActions";
   import Icon from "./Icon.svelte";
   import FilesSearch from "./FilesSearch.svelte";
@@ -79,6 +79,9 @@
   let listEl: HTMLDivElement | undefined = $state();
   let findEl: HTMLInputElement | undefined = $state();
   let dropDir = $state<string | null>(null);
+  let editingPath = $state(false);
+  let pathDraft = $state("");
+  let pathBusy = $state(false);
 
   // Mod+P focuses the find box.
   $effect(() => {
@@ -88,6 +91,87 @@
       findEl?.select();
     });
   });
+
+  // Scroll the target row into view after Reveal in Files.
+  let seenReveal = 0;
+  $effect(() => {
+    const rt = app.files.revealTarget;
+    if (!rt || rt.host !== host || rt.seq === seenReveal) return;
+    seenReveal = rt.seq;
+    void tick().then(() => {
+      const el = listEl?.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(rt.path)}"]`);
+      el?.scrollIntoView({ block: "nearest" });
+    });
+  });
+
+  // Reset inline path editor when switching hosts.
+  $effect(() => {
+    void host;
+    editingPath = false;
+  });
+
+  function startPathEdit() {
+    if (!f.root) return;
+    pathDraft = tildePath(f.root, f.home);
+    editingPath = true;
+  }
+
+  function cancelPathEdit() {
+    if (pathBusy) return;
+    editingPath = false;
+  }
+
+  function selectOnMount(el: HTMLInputElement) {
+    el.focus();
+    el.select();
+  }
+
+  async function submitPath(inputEl?: HTMLInputElement) {
+    const raw = pathDraft.trim();
+    if (!raw) {
+      editingPath = false;
+      return;
+    }
+    const target =
+      raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\") || raw.startsWith("/") || isWindowsPath(raw)
+        ? raw
+        : f.root
+          ? joinPath(f.root, raw)
+          : raw;
+    pathBusy = true;
+    try {
+      const st = await filesApi.stat(host, target);
+      if (!st) {
+        app.showToast(`Path not found: ${raw}`);
+        inputEl?.focus();
+        inputEl?.select();
+        return;
+      }
+      editingPath = false;
+      if (st.dir) {
+        await f.setRoot(st.path);
+      } else {
+        openFile(host, st.path);
+        void app.revealInFiles(host, st.path);
+      }
+    } catch (e) {
+      app.showToast(errText(e));
+      inputEl?.focus();
+    } finally {
+      pathBusy = false;
+    }
+  }
+
+  function onPathKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void submitPath(e.currentTarget as HTMLInputElement);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      editingPath = false;
+    }
+  }
 
   function setView(v: FilesView) {
     f.view = v;
@@ -285,18 +369,41 @@
       <button class="icon-btn sm" title="Parent folder" aria-label="Parent folder" disabled={!rootListing?.parent} onclick={() => rootListing?.parent && void f.setRoot(rootListing.parent)}>
         <Icon name="up" size={13} />
       </button>
-      <div class="trail" bind:this={trailEl}>
-        {#each crumbs as c, i (c.path)}
-          {#if i > 0 && crumbs[i - 1].label !== "/"}<span class="sep">/</span>{/if}
-          <button
-            class="crumb"
-            class:drop={dropDir === c.path}
-            data-drop-dir={c.path}
-            onclick={() => void f.setRoot(c.path)}
-            title={c.path}>{f.home && c.path === f.home ? "~" : c.label}</button
-          >
-        {/each}
-      </div>
+      {#if editingPath}
+        <input
+          class="path-input"
+          bind:value={pathDraft}
+          onkeydown={onPathKey}
+          onblur={cancelPathEdit}
+          placeholder="Path (~/… or /…)"
+          aria-label="Go to path"
+          spellcheck="false"
+          disabled={pathBusy}
+          use:selectOnMount
+        />
+      {:else}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <div
+          class="trail"
+          bind:this={trailEl}
+          onclick={(e) => !(e.target as HTMLElement).closest(".crumb") && startPathEdit()}
+          ondblclick={startPathEdit}
+        >
+          {#each crumbs as c, i (c.path)}
+            {#if i > 0 && crumbs[i - 1].label !== "/"}<span class="sep">/</span>{/if}
+            <button
+              class="crumb"
+              class:drop={dropDir === c.path}
+              data-drop-dir={c.path}
+              onclick={() => void f.setRoot(c.path)}
+              title={c.path}>{f.home && c.path === f.home ? "~" : c.label}</button
+            >
+          {/each}
+        </div>
+        <button class="icon-btn sm" title="Go to path" aria-label="Go to path" disabled={!f.root} onclick={startPathEdit}>
+          <Icon name="edit" size={12} />
+        </button>
+      {/if}
       <button class="icon-btn sm" title="Sort and hidden files" aria-label="Sort and hidden files" onclick={sortMenu}>
         <Icon name="sort" size={13} />
       </button>
@@ -365,6 +472,7 @@
               role="treeitem"
               aria-selected={f.selection.has(e.path)}
               aria-expanded={e.dir ? f.openDirs.has(e.path) : undefined}
+              data-path={e.path}
               data-drop-dir={e.dir ? e.path : undefined}
               title={`${e.name}${e.symlink ? " (link)" : ""}${e.dir ? "" : `\n${formatSize(e.size)}`}${e.mtime ? ` · ${formatTime(e.mtime)}` : ""}`}
               onclick={(ev) => clickEntry(ev, e)}
@@ -496,6 +604,20 @@
     overflow-x: auto;
     scrollbar-width: none;
     white-space: nowrap;
+    cursor: text;
+  }
+  .path-input {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 7px;
+    border: 1px solid var(--accent);
+    background: var(--surface);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11.5px;
   }
   .trail::-webkit-scrollbar {
     display: none;

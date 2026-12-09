@@ -35,16 +35,40 @@
       return list;
     }
     const s = app.sessions.get(menu.termId);
+    const termHost = app.terms.find((t) => t.id === menu.termId)?.host ?? app.selected;
     const hasSelection = s?.term.hasSelection() ?? false;
     const list: Entry[] = [];
     if (menu.link) {
       const link = menu.link;
-      list.push(
-        { kind: "url", id: "url", text: link },
-        { kind: "action", id: "open-link", label: "Open Link", icon: "external", run: () => s?.openLinkUrl(link) },
-        { kind: "action", id: "copy-link", label: "Copy Link", icon: "link", run: () => s?.copyText(link) },
-        { kind: "sep", id: "sep-link" },
-      );
+      if (link.kind === "web") {
+        list.push(
+          { kind: "url", id: "url", text: link.url },
+          { kind: "action", id: "open-link", label: "Open Link", icon: "external", run: () => s?.openLinkUrl(link.url) },
+          { kind: "action", id: "copy-link", label: "Copy Link", icon: "link", run: () => s?.copyText(link.url) },
+          { kind: "sep", id: "sep-link" },
+        );
+      } else {
+        const display = link.line ? `${link.path}:${link.line}` : link.path;
+        list.push(
+          { kind: "url", id: "url", text: display },
+          {
+            kind: "action",
+            id: "preview-file",
+            label: "Preview File",
+            icon: "eye",
+            run: () => app.files.openViewer({ host: termHost, path: link.path, line: link.line }),
+          },
+          {
+            kind: "action",
+            id: "reveal-file",
+            label: "Reveal in Files",
+            icon: "folderOpen",
+            run: () => void app.revealInFiles(termHost, link.path),
+          },
+          { kind: "action", id: "copy-path", label: "Copy Path", icon: "copy", run: () => s?.copyText(link.path) },
+          { kind: "sep", id: "sep-link" },
+        );
+      }
     }
     list.push(
       {

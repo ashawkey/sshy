@@ -209,11 +209,11 @@ pub async fn files_list(files: tauri::State<'_, Files>, host: String, path: Stri
     .await
 }
 
-/// Stat a path (with `~` expanded); None if it doesn't exist.
+/// Stat a path (with `~` expanded and `.`/`..` collapsed); None if it doesn't exist.
 #[tauri::command]
 pub async fn files_stat(files: tauri::State<'_, Files>, host: String, path: String) -> R<Option<Stat>> {
     blocking(&files, &host, move |fs| {
-        let path = fs.expand(&path)?;
+        let path = fs.normalize(&fs.expand(&path)?);
         match fs.stat(&path) {
             Ok(m) => Ok(Some(Stat { path, dir: m.dir, size: m.size, mtime: m.mtime })),
             Err(e) => match &fs {
@@ -221,6 +221,20 @@ pub async fn files_stat(files: tauri::State<'_, Files>, host: String, path: Stri
                 _ => Ok(None),
             },
         }
+    })
+    .await
+}
+
+/// Stat many paths in one round-trip (used to validate terminal file links).
+#[tauri::command]
+pub async fn files_stat_many(files: tauri::State<'_, Files>, host: String, paths: Vec<String>) -> R<Vec<Option<Stat>>> {
+    let paths: Vec<String> = paths.into_iter().take(64).collect();
+    blocking(&files, &host, move |fs| {
+        let res = fs.stat_many(&paths)?;
+        Ok(res
+            .into_iter()
+            .map(|o| o.map(|(path, m)| Stat { path, dir: m.dir, size: m.size, mtime: m.mtime }))
+            .collect())
     })
     .await
 }
@@ -274,20 +288,59 @@ pub struct Preview {
     mime: Option<&'static str>,
     text: Option<String>,
     truncated: bool,
+    tail: bool,
+}
+
+/// Skip a partial UTF-8 sequence (and partial first line) at the start of a tail slice.
+fn trim_tail_start(data: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < data.len() && (data[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    let slice = &data[i..];
+    if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+        if nl + 1 < slice.len() {
+            return &slice[nl + 1..];
+        }
+    }
+    slice
 }
 
 #[tauri::command]
-pub async fn files_read(files: tauri::State<'_, Files>, host: String, path: String) -> R<Preview> {
+pub async fn files_read(files: tauri::State<'_, Files>, host: String, path: String, tail: Option<bool>) -> R<Preview> {
+    let want_tail = tail.unwrap_or(false);
     blocking(&files, &host, move |fs| {
         let m = fs.stat(&path)?;
         if m.dir {
             return Err("is a directory".into());
         }
         let name = fs.file_name(&path);
-        let mut p = Preview { path: path.clone(), name, size: m.size, mtime: m.mtime, kind: "binary", mime: None, text: None, truncated: false };
+        let mut p = Preview {
+            path: path.clone(),
+            name,
+            size: m.size,
+            mtime: m.mtime,
+            kind: "binary",
+            mime: None,
+            text: None,
+            truncated: false,
+            tail: false,
+        };
         if let Some((kind, mime)) = media_type(&p.name) {
             p.kind = kind;
             p.mime = Some(mime);
+            return Ok(p);
+        }
+        if want_tail && m.size > MAX_TEXT_BYTES as u64 {
+            let data = fs.read_tail(&path, m.size, MAX_TEXT_BYTES)?;
+            let slice = trim_tail_start(&data);
+            if is_binary(slice) {
+                return Ok(p);
+            }
+            p.truncated = true;
+            p.tail = true;
+            p.kind = "text";
+            p.text = Some(String::from_utf8_lossy(slice).into_owned());
             return Ok(p);
         }
         let data = fs.read_head(&path, MAX_TEXT_BYTES + 1)?;
@@ -907,6 +960,16 @@ mod tests {
         s.pop();
         assert!(!is_binary(&s));
         assert!(!is_binary(&[]));
+    }
+
+    #[test]
+    fn tail_trim() {
+        assert_eq!(trim_tail_start(b"artial\nline2\nline3\n"), b"line2\nline3\n");
+        // Cut mid UTF-8 char before newline
+        assert_eq!(trim_tail_start(b"\x80\x80abc\nfull\n"), b"full\n");
+        // Single long line with no internal newline: skips only continuation bytes
+        assert_eq!(trim_tail_start(b"\x80ok\n"), b"ok\n");
+        assert_eq!(trim_tail_start(b"\x80\xbfhello"), b"hello");
     }
 
     #[test]

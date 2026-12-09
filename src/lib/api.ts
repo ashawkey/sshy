@@ -82,6 +82,7 @@ export interface Preview {
   mime: string | null;
   text: string | null;
   truncated: boolean;
+  tail?: boolean;
 }
 
 export type TransferEvent =
@@ -154,9 +155,10 @@ export const files = {
   visible: (host: string | null) => invoke<void>("files_visible", { host }),
   list: (host: string, path: string) => invoke<Listing>("files_list", { host, path }),
   stat: (host: string, path: string) => invoke<FileStat | null>("files_stat", { host, path }),
+  statMany: (host: string, paths: string[]) => invoke<(FileStat | null)[]>("files_stat_many", { host, paths }),
   exists: (host: string, dir: string, names: string[]) => invoke<string[]>("files_exists", { host, dir, names }),
   mkdir: (host: string, dir: string, name: string) => invoke<string>("files_mkdir", { host, dir, name }),
-  read: (host: string, path: string) => invoke<Preview>("files_read", { host, path }),
+  read: (host: string, path: string, tail = false) => invoke<Preview>("files_read", { host, path, tail }),
   raw: (host: string, path: string, max: number) => invoke<ArrayBuffer>("files_raw", { host, path, max }),
   openLocal: (host: string, path: string) => invoke<void>("files_open_local", { host, path }),
   /** Copy `sources` on host `from` into folder `destDir` on host `to` (one side is @local). */

@@ -2,7 +2,7 @@
   import { tick } from "svelte";
 
   /** Highlighted HTML per line. */
-  let { lines, wrap = false, line = null }: { lines: string[]; wrap?: boolean; line?: number | null } = $props();
+  let { lines, wrap = false, line = null, showNumbers = true }: { lines: string[]; wrap?: boolean; line?: number | null; showNumbers?: boolean } = $props();
 
   const CHUNK = 200;
   const chunks = $derived.by(() => {
@@ -11,13 +11,14 @@
       let html = "";
       const end = Math.min(lines.length, i + CHUNK);
       for (let k = i; k < end; k++) {
-        html += `<div class="l" data-line="${k + 1}"><span class="n" data-n="${k + 1}"></span><span class="t">${lines[k] || " "}</span></div>`;
+        const num = showNumbers ? `<span class="n" data-n="${k + 1}"></span>` : `<span class="n tail"></span>`;
+        html += `<div class="l" data-line="${k + 1}">${num}<span class="t">${lines[k] || " "}</span></div>`;
       }
       out.push(html);
     }
     return out;
   });
-  const gutter = $derived(`${String(lines.length).length + 1}ch`);
+  const gutter = $derived(showNumbers ? `${String(lines.length).length + 1}ch` : "1ch");
 
   let el: HTMLDivElement | undefined = $state();
 

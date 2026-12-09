@@ -26,7 +26,8 @@ import {
 import { IconAlert, problemCount } from "./alert";
 import { files as filesApi } from "./api";
 import { errText, FilesState, type SavedFiles } from "./files.svelte";
-import { cdCommand, resolveWorkdir } from "./paths";
+import { FileStatCache, type TerminalLink } from "./filelinks";
+import { cdCommand, parentPath, relativeTo, resolveWorkdir } from "./paths";
 
 export { TUNNELS_TAB };
 export const LOCAL = "@local";
@@ -92,7 +93,7 @@ export interface TerminalContextMenu {
   termId: string;
   x: number;
   y: number;
-  link: string | null;
+  link: TerminalLink | null;
 }
 
 export interface MenuItem {
@@ -244,6 +245,8 @@ class AppState {
 
   /** Non-reactive: xterm instances keyed by terminal id. */
   sessions = new Map<string, TermSession>();
+  /** Non-reactive: per-host stat cache for terminal file links. */
+  private fileStatCaches = new Map<string, FileStatCache>();
 
   hostTabs = $derived(this.tabs.filter((t) => t.host === this.selected));
   /** Active tab id of the selected host, or TUNNELS_TAB. */
@@ -350,7 +353,53 @@ class AppState {
   /** Show / hide the file panel; showing it is what connects to the host. */
   toggleFiles(open = !this.files.open) {
     this.files.open = open;
-    if (open) void this.files.of(this.selected).start(this.focusedWorkdir());
+    if (open) {
+      this.fileStatCaches.get(this.selected)?.resetError();
+      void this.files.of(this.selected).start(this.focusedWorkdir());
+    }
+  }
+
+  /** Per-host stat cache for terminal file-link resolution. */
+  private statCache(host: string): FileStatCache {
+    let c = this.fileStatCaches.get(host);
+    if (!c) {
+      c = new FileStatCache((paths) => filesApi.statMany(host, paths));
+      this.fileStatCaches.set(host, c);
+    }
+    return c;
+  }
+
+  /** Open the file panel on `host`, ensure `filePath` is expanded, select and scroll to it. */
+  async revealInFiles(host: string, filePath: string) {
+    const dir = parentPath(filePath);
+    if (!dir) return;
+    if (this.selected !== host) this.selected = host;
+    this.files.open = true;
+    const f = this.files.of(host);
+    this.fileStatCaches.get(host)?.resetError();
+    await f.start(dir);
+    f.view = "files";
+    f.query = "";
+    f.hits = [];
+    if (f.root && relativeTo(f.root, dir) !== null) {
+      // Expand and load every folder along the path from root down to `dir`.
+      const chain: string[] = [];
+      let cur: string | null = dir;
+      while (cur && cur !== f.root) {
+        chain.push(cur);
+        cur = parentPath(cur);
+      }
+      chain.reverse();
+      const nextOpen = new Set(f.openDirs);
+      for (const d of chain) nextOpen.add(d);
+      f.openDirs = nextOpen;
+      await Promise.all(chain.map((d) => (f.listings[d]?.listing ? Promise.resolve(true) : f.loadDir(d))));
+      this.persistLayout();
+    } else {
+      await f.setRoot(dir);
+    }
+    f.select(filePath, "single", [filePath]);
+    this.files.revealTarget = { host, path: filePath, seq: (this.files.revealTarget?.seq ?? 0) + 1 };
   }
 
   /** Point the file panel at the focused terminal's directory. */
@@ -465,6 +514,12 @@ class AppState {
       isAppShortcut: (e) => matchShortcut(e) !== null,
       onContextMenu: (req) => {
         this.contextMenu = { termId: term.id, ...req };
+      },
+      fileLinks: {
+        peek: (p) => this.statCache(term.host).peek(p),
+        resolve: (paths) => this.statCache(term.host).resolve(paths),
+        home: () => this.files.hosts[term.host]?.home ?? null,
+        openFile: (path, line) => this.files.openViewer({ host: term.host, path, line }),
       },
     }, this.fontSize);
     s.workdir = term.workdir ?? null;
@@ -649,6 +704,10 @@ class AppState {
       case "newTab":
         return this.newTab();
       case "closeTab":
+        if (this.files.viewer) {
+          this.files.closeViewer();
+          return;
+        }
         if (this.focused) this.closePane(this.focused);
         return;
       case "splitH":
@@ -760,6 +819,7 @@ class AppState {
   }
 
   private retryAllHosts() {
+    for (const c of this.fileStatCaches.values()) c.clear();
     for (const host of Object.keys(this.hostConn)) this.reconnectHost(host);
   }
 

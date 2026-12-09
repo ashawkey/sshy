@@ -39,7 +39,7 @@ src/                        Svelte 5 frontend
   lib/files.svelte.ts       file browser state: per-host HostFiles, panel, viewer, transfers
   lib/fileActions.ts        open / download / upload / context-menu items for files
   lib/highlight.ts          highlight.js + Markdown / notebook rendering (lazy chunk, loaded by the viewer)
-  lib/filetype.ts, fuzzy.ts, diff.ts, csv.ts, paths.ts, find.ts   pure helpers of the file browser
+  lib/filetype.ts, fuzzy.ts, diff.ts, csv.ts, paths.ts, find.ts, filelinks.ts   pure helpers of the file browser
 tests/                      unit tests for the pure TS modules (node --test)
 preview.html                browser harness with a mocked backend (see below)
 site/                       GitHub Pages landing page
@@ -58,7 +58,7 @@ site/                       GitHub Pages landing page
 | terminals | `pty_spawn`, `pty_write`, `pty_write_binary`, `pty_resize`, `pty_kill`, `pty_kill_all` |
 | tunnels | `tunnels_get`, `tunnel_upsert`, `tunnel_delete`, `tunnel_set_enabled`, `tunnel_restart`, `tunnel_logs`, `tunnel_preview` |
 | key/value store | `store_read`, `store_write`, `store_remove` |
-| files | `files_home`, `files_visible`, `files_list`, `files_stat`, `files_exists`, `files_mkdir`, `files_read`, `files_raw`, `files_open_local`, `files_transfer`, `files_cancel`, `files_find`, `files_search` |
+| files | `files_home`, `files_visible`, `files_list`, `files_stat`, `files_stat_many`, `files_exists`, `files_mkdir`, `files_read`, `files_raw`, `files_open_local`, `files_transfer`, `files_cancel`, `files_find`, `files_search` |
 | git | `git_status`, `git_diff`, `git_log` |
 
 (`files` / `git` commands are wrapped in `api.ts`'s `files` object.)
@@ -150,7 +150,8 @@ run locally), anything else an ssh alias (`Fs::Remote`). Both sides share limits
   except the host the panel shows (`files_visible`); `on_resume` drops all sessions (the next request
   reconnects); `shutdown` (`RunEvent::Exit`) closes them and sends `ssh -O exit` to our masters. A request
   that fails because the session died is retried once on a fresh one.
-- *Limits.* Listings stop at 2000 entries; `files_read` returns `text` (first 512 KiB, `truncated`) unless
+- *Limits.* Listings stop at 2000 entries; `files_read` returns `text` (first 512 KiB, or last 512 KiB when
+  `tail` is set, `truncated`) unless
   the extension says image / video / audio / pdf or the first 8 KiB have a NUL or invalid UTF-8 (`binary`);
   `files_raw` returns bytes (`ipc::Response`) up to the caller's `max` (≤ 256 MiB); the viewer turns them into
   blob URLs (images ≤ 32 MiB, other media ≤ 160 MiB). `files_open_local` copies remote files (≤ 1 GiB) to
@@ -205,7 +206,15 @@ tabs or re-splitting never re-creates a terminal. Only visible terminals hold a 
   hyperlinks (`Terminal` `linkHandler`, used by Markdown renderers / Claude Code / git; without `linkHandler`,
   xterm falls back to `confirm()` + `window.open()`, which WKWebView blocks). Left-click without a selection
   opens via the opener plugin; hovering shows a `.term-link-tip` URL preview; right-clicking opens the glass
-  `ContextMenu` with Open Link / Copy Link; non-HTTP links (`file://`) stay disabled;
+  `ContextMenu` with Open Link / Copy Link;
+- file links (`lib/filelinks.ts`) work for both OSC 8 `file://` hyperlinks and plain-text file paths (absolute,
+  `~/…`, or relative to `TermSession.workdir`, with optional `:line[:col]` / `(line,col)` / `#Lline` / `, line N`
+  suffixes). A custom `ILinkProvider` (registered after `WebLinksAddon`) validates candidates against the
+  terminal's host via batched `files_stat_many` with a per-host TTL + error-backoff cache (`FileStatCache`),
+  ignoring directories and non-existent paths. Left-clicking opens the file directly in `FileViewer` (jumping to
+  the line if present); hovering shows the resolved path in `.term-link-tip`; right-clicking offers Preview File,
+  Reveal in Files, and Copy Path. Non-HTTP schemes other than validated `file://` (e.g. `javascript:`) stay
+  disabled and `file://` is never passed to the system opener;
 - opaque light/dark palettes; `watchTheme` swaps them live;
 - font size is global (`app.fontSize`, `localStorage` `sshy.fontSize`): `Ctrl` (`⌘` on macOS) + `=`/`-`/`0`
   are app shortcuts (`matchShortcut`), and `setFontSize` refits each terminal;
@@ -270,8 +279,11 @@ the third grid column of `App.svelte` (resizable, width in `session.json` with e
 folders); it always starts closed, and opening it (`toggleFiles`) is what calls `start` and connects. Sync
 (`syncFilesToTerminal`) resolves the focused terminal's `workdir` (`~` via `files_home`) and stats it;
 `cdInTerminal` types `cd -- '<dir>'` (PowerShell: `Set-Location -LiteralPath`) only when
-`TermSession.atPrompt`. `FileViewer` overlays the terminal area (Esc closes, `Mod+F` finds in it via the CSS
-Custom Highlight API, `:N` jumps to a line); it lazy-loads `lib/highlight.ts`. Markdown is rendered with
+`TermSession.atPrompt`. The breadcrumb bar doubles as a Go-to-Path input (clicking its empty area, double-clicking,
+or its edit button) that jumps to a directory or opens a file directly. `FileViewer` overlays the terminal area
+(Esc or `Mod+W` closes it without closing the terminal tab behind it; `Mod+F` finds in it via the CSS Custom
+Highlight API, `:N` jumps to a line; top bar includes Refresh and Reveal in Files; truncated text files can toggle
+between head and tail); it lazy-loads `lib/highlight.ts`. Markdown is rendered with
 `marked` with raw HTML escaped, links limited to http(s)/mailto/anchors (relative links open in the viewer)
 and local images loaded as blobs. Code is highlighted as a whole file (≤ 200 000 chars), split per line and
 rendered in 200-line chunks with `content-visibility: auto`. Diffs use the `diff` package (1 s timeout) with

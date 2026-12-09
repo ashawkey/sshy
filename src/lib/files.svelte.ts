@@ -382,6 +382,8 @@ export class FilesState {
   focusFind = $state(0);
   /** Bumped to open find-in-file in the viewer (Mod+F). */
   viewerFind = $state(0);
+  /** Target path to scroll into view in the file tree (set by Reveal in Files). */
+  revealTarget = $state<{ host: string; path: string; seq: number } | null>(null);
   /** Folder getting a new subfolder (inline name prompt). */
   mkdir = $state<{ host: string; dir: string } | null>(null);
   private saved: Record<string, SavedHostFiles> = {};

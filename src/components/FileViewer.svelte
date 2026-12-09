@@ -31,6 +31,7 @@
   let preview = $state<Preview | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
+  let tailMode = $state(false);
   let blobUrl = $state<string | null>(null);
   let mediaError = $state<string | null>(null);
   /** Full text of a notebook too big for the text preview. */
@@ -75,30 +76,44 @@
     return "";
   });
 
-  async function load() {
+  async function load(opts: { keepPreview?: boolean; tail?: boolean } = {}) {
     const p = path;
+    const wantTail = opts.tail ?? tailMode;
+    tailMode = wantTail;
     loading = true;
     error = null;
-    preview = null;
-    fullText = null;
-    mediaError = null;
+    if (!opts.keepPreview) {
+      preview = null;
+      fullText = null;
+      mediaError = null;
+      revokeBlob();
+    }
     diff = null;
     diffError = null;
     log = null;
     logError = null;
     commit = null;
     commitDiff = null;
-    revokeBlob();
     try {
-      const [pr, mod] = await Promise.all([api.read(host, p), hl ? Promise.resolve(hl) : import("../lib/highlight")]);
+      const [pr, mod] = await Promise.all([api.read(host, p, wantTail), hl ? Promise.resolve(hl) : import("../lib/highlight")]);
       if (p !== path) return;
       hl = mod;
+      if (opts.keepPreview) {
+        fullText = null;
+        mediaError = null;
+        revokeBlob();
+      }
       preview = pr;
-      if (pr.kind === "text" && pr.truncated && isNotebook(pr.name) && pr.size <= MAX_NOTEBOOK) {
+      if (pr.kind === "text" && pr.truncated && !pr.tail && isNotebook(pr.name) && pr.size <= MAX_NOTEBOOK) {
         const buf = await api.raw(host, p, MAX_NOTEBOOK);
         if (p === path) fullText = new TextDecoder().decode(buf);
       }
       if (pr.kind !== "text" && pr.kind !== "binary") void loadMedia(pr);
+      if (pr.tail) {
+        void tick().then(() => {
+          if (bodyEl && p === path) bodyEl.scrollTop = bodyEl.scrollHeight;
+        });
+      }
     } catch (e) {
       if (p === path) error = errText(e);
     } finally {
@@ -106,6 +121,15 @@
     }
     if (tab === "changes") void loadDiff();
     if (tab === "history") void loadLog();
+  }
+
+  function refresh() {
+    void load({ keepPreview: true, tail: tailMode });
+  }
+
+  function toggleTail() {
+    gotoLine = null;
+    void load({ keepPreview: true, tail: !tailMode });
   }
 
   function revokeBlob() {
@@ -184,7 +208,9 @@
     const key = `${host}\0${path}`;
     if (key === loadedFor) return;
     loadedFor = key;
-    tab = v.tab ?? "file";
+    tailMode = false;
+    gotoLine = null;
+    tab = v.tab ?? (v.line && rendered ? "source" : "file");
     void load();
   });
   $effect(() => {
@@ -356,6 +382,8 @@
       {#if tab === "changes" || (tab === "history" && commit)}
         <button class="icon-btn sm" class:active={split} title="Side by side" aria-label="Side by side" onclick={toggleSplit}><Icon name="columns" size={14} /></button>
       {/if}
+      <button class="icon-btn sm" class:spin={loading || diffLoading} title="Refresh" aria-label="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
+      <button class="icon-btn sm" title="Reveal in Files" aria-label="Reveal in Files" onclick={() => void app.revealInFiles(host, path)}><Icon name="files" size={14} /></button>
       <button class="icon-btn sm" title="Find ({app.platform === 'macos' ? '⌘F' : 'Ctrl+Shift+F'}; :N goes to line N)" aria-label="Find" onclick={openFind}><Icon name="search" size={14} /></button>
       <button class="icon-btn sm" title="Copy path" aria-label="Copy path" onclick={() => copyText(path)}><Icon name="copy" size={14} /></button>
       <button class="icon-btn sm" title="Open with default app" aria-label="Open with default app" onclick={() => void openWithSystem(host, path)}><Icon name="external" size={14} /></button>
@@ -381,14 +409,19 @@
 
   <div class="body" bind:this={bodyEl}>
     {#if tab === "file" || tab === "source"}
-      {#if loading}
+      {#if loading && !preview}
         <div class="msg">Loading…</div>
       {:else if error}
         <div class="msg error">{error}</div>
       {:else if preview}
         {#if preview.kind === "text"}
           {#if preview.truncated && !fullText}
-            <div class="banner no-find">Showing the first 512 KB of {formatSize(preview.size)}. <button class="link" onclick={() => void openWithSystem(host, path)}>Open with default app</button></div>
+            <div class="banner no-find">
+              Showing the {preview.tail ? "last" : "first"} 512 KB of {formatSize(preview.size)}.
+              <button class="link" onclick={toggleTail}>{preview.tail ? "View head" : "View tail"}</button>
+              ·
+              <button class="link" onclick={() => void openWithSystem(host, path)}>Open with default app</button>
+            </div>
           {/if}
           {#if tab === "file" && (markdown || notebook)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -408,7 +441,7 @@
           {:else if !text}
             <div class="msg">Empty file</div>
           {:else}
-            <CodeView {lines} {wrap} {line} />
+            <CodeView {lines} {wrap} line={preview.tail ? null : line} showNumbers={!preview.tail} />
           {/if}
         {:else if preview.kind === "binary"}
           <div class="msg">
@@ -836,5 +869,13 @@
     border-top: 1px solid var(--line);
     color: var(--text-3);
     font-size: 11px;
+  }
+  .spin :global(svg) {
+    animation: spin 0.7s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

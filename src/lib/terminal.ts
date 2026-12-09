@@ -1,4 +1,4 @@
-import { Terminal, type ITheme } from "@xterm/xterm";
+import { Terminal, type ILink, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
@@ -7,10 +7,12 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, Channel, type PtyEvent, type PtyTarget } from "./api";
+import { api, Channel, type FileStat, type PtyEvent, type PtyTarget } from "./api";
 import { isDark } from "./theme";
 import { ImeInputGuard, keySequence, osc52Text, safeWebUrl } from "./keys";
 import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
+import { findFileCandidates, parseFileUri, resolveFileCandidates, type TerminalLink } from "./filelinks";
+import { tildePath } from "./paths";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
 
@@ -20,6 +22,17 @@ export interface StateDetail {
   /** When the next reconnect attempt fires (ms epoch), when `reconnecting`. */
   retryAt?: number;
   attempt?: number;
+}
+
+export interface FileLinkResolver {
+  /** Synchronous cache lookup: undefined = miss, null = missing, FileStat = found. */
+  peek(path: string): FileStat | null | undefined;
+  /** Batch stat paths on this host (null when host is unreachable / backed off). */
+  resolve(paths: string[]): Promise<(FileStat | null)[] | null>;
+  /** Cached home directory for this host, if known. */
+  home(): string | null;
+  /** Open a file in the built-in preview viewer. */
+  openFile(path: string, line?: number): void;
 }
 
 export interface SessionHooks {
@@ -40,7 +53,9 @@ export interface SessionHooks {
   /** Return true if the key event is an app shortcut (terminal must ignore it). */
   isAppShortcut(e: KeyboardEvent): boolean;
   /** Right-click on the terminal: open the glass context menu at `(x, y)`. */
-  onContextMenu(req: { x: number; y: number; link: string | null }): void;
+  onContextMenu(req: { x: number; y: number; link: TerminalLink | null }): void;
+  /** File-path link resolution & preview opening on this terminal's host. */
+  fileLinks: FileLinkResolver;
 }
 
 // A connection that has stayed up this long is considered working (ssh's
@@ -157,8 +172,10 @@ export class TermSession {
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObs: ResizeObserver;
   private imeGuard: ImeInputGuard;
-  private hoveredLink: string | null = null;
+  private hoveredLink: TerminalLink | null = null;
   private linkTip: HTMLDivElement;
+  private linkProvideSeq = 0;
+  private hoverSeq = 0;
   /** Last size sent to the pty, to skip redundant resizes. */
   private sentSize = "";
   /** A program other than the shell owns the terminal (local shells only). */
@@ -194,11 +211,13 @@ export class TermSession {
       cursorBlink: true,
       scrollback: 10000,
       macOptionIsMeta: true,
-      // OSC 8 hyperlinks (used by Markdown renderers, Claude Code, git, …).
+      // OSC 8 hyperlinks (used by Markdown renderers, Claude Code, git, ls --hyperlink, …).
       // Without `linkHandler`, xterm falls back to `confirm()` + `window.open()`,
-      // which WKWebView blocks silently. Leaving `allowNonHttpProtocols` unset
-      // restricts activation to http(s) links.
+      // which WKWebView blocks silently. `allowNonHttpProtocols` lets `file://`
+      // reach our handler; non-http(s) links are NEVER passed to `openUrl` —
+      // only validated `file://` links open in the read-only preview viewer.
       linkHandler: {
+        allowNonHttpProtocols: true,
         activate: (e, uri) => this.openLink(e, uri),
         hover: (e, uri) => this.hoverLink(e, uri),
         leave: () => this.leaveLink(),
@@ -218,6 +237,10 @@ export class TermSession {
         leave: () => this.leaveLink(),
       }),
     );
+    // Registered after WebLinksAddon so http(s) links always take priority.
+    this.term.registerLinkProvider({
+      provideLinks: (y, cb) => this.provideFileLinks(y, cb),
+    });
 
     this.imeGuard = new ImeInputGuard((d) => {
       if (this.disposed) return;
@@ -255,7 +278,10 @@ export class TermSession {
     });
 
     this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
-    this.el.addEventListener("mouseleave", () => this.leaveLink());
+    this.el.addEventListener("mouseleave", () => {
+      this.linkProvideSeq++;
+      this.leaveLink();
+    });
 
     this.resizeObs = new ResizeObserver(() => this.scheduleFit());
     this.resizeObs.observe(this.el);
@@ -266,25 +292,215 @@ export class TermSession {
     // right-clicks or drag selections.
     if (e.button !== 0 || this.term.hasSelection()) return;
     const url = safeWebUrl(uri);
-    if (url) void openUrl(url).catch(() => {});
-  }
-
-  private hoverLink(e: MouseEvent, uri: string) {
-    const url = safeWebUrl(uri);
-    this.hoveredLink = url;
-    if (!url) {
-      this.leaveLink();
+    if (url) {
+      void openUrl(url).catch(() => {});
       return;
     }
+    const file = parseFileUri(uri);
+    if (file) void this.activateFilePath(file.path, file.line);
+  }
+
+  private async activateFilePath(path: string, line?: number) {
+    const cached = this.hooks.fileLinks.peek(path);
+    if (cached !== undefined) {
+      if (cached && !cached.dir) this.hooks.fileLinks.openFile(cached.path, line);
+      return;
+    }
+    const res = await this.hooks.fileLinks.resolve([path]);
+    const st = res?.[0];
+    if (st && !st.dir && !this.disposed) this.hooks.fileLinks.openFile(st.path, line);
+  }
+
+  private showLinkTip(e: MouseEvent, label: string) {
     const rect = this.el.getBoundingClientRect();
-    this.linkTip.textContent = url;
+    this.linkTip.textContent = label;
     this.linkTip.classList.toggle("top", e.clientY > rect.bottom - 44);
     this.linkTip.classList.add("show");
   }
 
-  private leaveLink() {
+  private hoverLink(e: MouseEvent, uri: string) {
+    const seq = ++this.hoverSeq;
+    const url = safeWebUrl(uri);
+    if (url) {
+      this.hoveredLink = { kind: "web", url };
+      this.showLinkTip(e, url);
+      return;
+    }
+    const file = parseFileUri(uri);
+    if (!file) {
+      this.leaveLink();
+      return;
+    }
+    const cached = this.hooks.fileLinks.peek(file.path);
+    if (cached !== undefined) {
+      if (cached && !cached.dir) this.hoverFileLink(e, cached.path, file.line);
+      else this.leaveLink();
+      return;
+    }
     this.hoveredLink = null;
     this.linkTip.classList.remove("show");
+    void this.hooks.fileLinks.resolve([file.path]).then((res) => {
+      if (seq !== this.hoverSeq || this.disposed) return;
+      const st = res?.[0];
+      if (st && !st.dir) this.hoverFileLink(e, st.path, file.line);
+    });
+  }
+
+  private hoverFileLink(e: MouseEvent, path: string, line?: number) {
+    this.hoveredLink = { kind: "file", path, ...(line ? { line } : {}) };
+    const display = tildePath(path, this.hooks.fileLinks.home()) + (line ? `:${line}` : "");
+    this.showLinkTip(e, display);
+  }
+
+  private leaveLink() {
+    this.hoverSeq++;
+    this.hoveredLink = null;
+    this.linkTip.classList.remove("show");
+  }
+
+  /**
+   * Read the logical wrapped line containing `lineIndex` (0-based), together
+   * with the `[row, col]` buffer cell for every UTF-16 code unit in `text`.
+   */
+  private readLogicalLine(lineIndex: number): { text: string; cells: [number, number][] } | null {
+    const buf = this.term.buffer.active;
+    let line = buf.getLine(lineIndex);
+    if (!line) return null;
+    let top = lineIndex;
+    while (line.isWrapped && top > 0 && lineIndex - top < 16) {
+      const prev = buf.getLine(top - 1);
+      if (!prev) break;
+      top--;
+      line = prev;
+    }
+    let bottom = lineIndex;
+    while (bottom - top < 32) {
+      const next = buf.getLine(bottom + 1);
+      if (!next || !next.isWrapped) break;
+      bottom++;
+    }
+    const cell = buf.getNullCell();
+    let text = "";
+    const cells: [number, number][] = [];
+    for (let y = top; y <= bottom; y++) {
+      const row = buf.getLine(y);
+      if (!row) break;
+      const nextRow = y < bottom ? buf.getLine(y + 1) : undefined;
+      const isLast = y === bottom;
+      let endCol = row.length;
+      if (isLast) {
+        while (endCol > 0) {
+          row.getCell(endCol - 1, cell);
+          if (cell.getWidth() !== 0 && cell.getChars() !== "" && cell.getChars() !== " ") break;
+          endCol--;
+        }
+      }
+      for (let x = 0; x < endCol; x++) {
+        row.getCell(x, cell);
+        if (cell.getWidth() === 0) continue;
+        const ch = cell.getChars();
+        // Early-wrapped wide char leaves an empty padding cell at the last column.
+        if (!isLast && x === row.length - 1 && ch === "" && nextRow?.isWrapped) {
+          nextRow.getCell(0, cell);
+          if (cell.getWidth() === 2) continue;
+        }
+        const s = ch || " ";
+        text += s;
+        for (let k = 0; k < s.length; k++) cells.push([y, x]);
+      }
+    }
+    return text ? { text, cells } : null;
+  }
+
+  private provideFileLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
+    const seq = ++this.linkProvideSeq;
+    const logical = this.readLogicalLine(bufferLineNumber - 1);
+    if (!logical) {
+      callback(undefined);
+      return;
+    }
+    const candidates = findFileCandidates(logical.text, isWin && !this.isSsh);
+    if (!candidates.length) {
+      callback(undefined);
+      return;
+    }
+    const home = this.hooks.fileLinks.home();
+    const resolved = candidates
+      .map((cand) => ({ cand, paths: resolveFileCandidates(cand.rawPath, this.workdir, home) }))
+      .filter((item) => item.paths.length > 0);
+    if (!resolved.length) {
+      callback(undefined);
+      return;
+    }
+
+    const allPaths: string[] = [];
+    const seen = new Set<string>();
+    let allCached = true;
+    for (const item of resolved) {
+      for (const p of item.paths) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          allPaths.push(p);
+          if (this.hooks.fileLinks.peek(p) === undefined) allCached = false;
+        }
+      }
+    }
+
+    const buf = this.term.buffer.active;
+    const nullCell = buf.getNullCell();
+    const buildLinks = (lookup: (p: string) => FileStat | null | undefined): ILink[] | undefined => {
+      const links: ILink[] = [];
+      for (const { cand, paths } of resolved) {
+        let hit: FileStat | null = null;
+        for (const p of paths) {
+          const st = lookup(p);
+          if (st && !st.dir) {
+            hit = st;
+            break;
+          }
+        }
+        if (!hit) continue;
+        const sc = logical.cells[cand.start];
+        const ec = logical.cells[cand.end - 1];
+        if (!sc || !ec) continue;
+        const endRow = buf.getLine(ec[0]);
+        const endWidth = endRow ? (endRow.getCell(ec[1], nullCell)?.getWidth() || 1) : 1;
+        const targetPath = hit.path;
+        const targetLine = cand.line;
+        links.push({
+          text: cand.text,
+          range: {
+            start: { x: sc[1] + 1, y: sc[0] + 1 },
+            end: { x: ec[1] + endWidth, y: ec[0] + 1 },
+          },
+          activate: (e) => {
+            if (e.button !== 0 || this.term.hasSelection()) return;
+            this.hooks.fileLinks.openFile(targetPath, targetLine);
+          },
+          hover: (e) => this.hoverFileLink(e, targetPath, targetLine),
+          leave: () => this.leaveLink(),
+        });
+      }
+      return links.length ? links : undefined;
+    };
+
+    if (allCached) {
+      callback(buildLinks((p) => this.hooks.fileLinks.peek(p)));
+      return;
+    }
+
+    void this.hooks.fileLinks.resolve(allPaths).then((stats) => {
+      // Never invoke a stale callback: xterm's Linkifier writes replies into
+      // the active line's map without checking if the mouse moved to another row.
+      if (seq !== this.linkProvideSeq || this.disposed) return;
+      if (!stats) {
+        callback(undefined);
+        return;
+      }
+      const map = new Map<string, FileStat | null>();
+      for (let i = 0; i < allPaths.length; i++) map.set(allPaths[i], stats[i] ?? null);
+      callback(buildLinks((p) => map.get(p)));
+    });
   }
 
   private showMenu(e: MouseEvent) {

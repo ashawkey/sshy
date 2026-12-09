@@ -499,8 +499,12 @@ impl SftpReader {
     }
 
     pub fn open_limited(s: Arc<Sftp>, path: &str, limit: u64) -> io::Result<Self> {
+        Self::open_range(s, path, 0, limit)
+    }
+
+    pub fn open_range(s: Arc<Sftp>, path: &str, start: u64, limit: u64) -> io::Result<Self> {
         let handle = s.open(path, OPEN_READ)?;
-        Ok(SftpReader { s, handle, next_off: 0, limit, pending: VecDeque::new(), buf: Vec::new(), pos: 0, eof: false })
+        Ok(SftpReader { s, handle, next_off: start, limit, pending: VecDeque::new(), buf: Vec::new(), pos: 0, eof: false })
     }
 
     fn request(&mut self, off: u64) -> io::Result<()> {

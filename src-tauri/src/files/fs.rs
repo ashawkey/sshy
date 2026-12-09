@@ -5,7 +5,7 @@
 
 use super::sftp::{Attrs, Sftp, SftpReader, SftpWriter};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -452,6 +452,34 @@ impl Fs {
         Ok(path.to_string())
     }
 
+    /// Lexically collapse `.`, `..` and repeated separators without resolving symlinks.
+    pub fn normalize(&self, path: &str) -> String {
+        match self {
+            Fs::Remote(_) => posix_normalize(path),
+            Fs::Local => {
+                #[cfg(windows)]
+                {
+                    let mut out = PathBuf::new();
+                    for comp in Path::new(path).components() {
+                        match comp {
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => {
+                                out.pop();
+                            }
+                            other => out.push(other.as_os_str()),
+                        }
+                    }
+                    let s = out.to_string_lossy().into_owned();
+                    if s.is_empty() { path.to_string() } else { s }
+                }
+                #[cfg(not(windows))]
+                {
+                    posix_normalize(path)
+                }
+            }
+        }
+    }
+
     pub fn join(&self, dir: &str, name: &str) -> String {
         match self {
             Fs::Local => Path::new(dir).join(name).to_string_lossy().into_owned(),
@@ -491,6 +519,37 @@ impl Fs {
         match self {
             Fs::Local => local_meta(Path::new(path)).map_err(es),
             Fs::Remote(r) => r.with_sftp(|s| s.stat(path)).map(|a| meta_of(&a)),
+        }
+    }
+
+    /// Stat many paths in one round-trip (expands `~` and normalizes each path).
+    pub fn stat_many(&self, paths: &[String]) -> R<Vec<Option<(String, Meta)>>> {
+        let mut expanded = Vec::with_capacity(paths.len());
+        for p in paths {
+            expanded.push(self.normalize(&self.expand(p)?));
+        }
+        match self {
+            Fs::Local => Ok(expanded
+                .into_iter()
+                .map(|p| local_meta(Path::new(&p)).ok().map(|m| (p, m)))
+                .collect()),
+            Fs::Remote(r) => {
+                if expanded.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let attrs = r.with_sftp(|s| {
+                    let res = s.stat_many(&expanded);
+                    if !s.alive() {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sftp session closed"));
+                    }
+                    Ok(res)
+                })?;
+                Ok(expanded
+                    .into_iter()
+                    .zip(attrs)
+                    .map(|(p, a)| a.ok().map(|a| (p, meta_of(&a))))
+                    .collect())
+            }
         }
     }
 
@@ -566,6 +625,28 @@ impl Fs {
             Fs::Remote(r) => r.with_sftp(|s| {
                 let mut buf = Vec::new();
                 SftpReader::open_limited(s.clone(), path, max as u64)?.take(max as u64).read_to_end(&mut buf)?;
+                Ok(buf)
+            }),
+        }
+    }
+
+    /// Read at most `max` bytes from the end of a file of known `size`.
+    pub fn read_tail(&self, path: &str, size: u64, max: usize) -> R<Vec<u8>> {
+        let start = size.saturating_sub(max as u64);
+        match self {
+            Fs::Local => {
+                let mut f = std::fs::File::open(path).map_err(es)?;
+                if start > 0 {
+                    f.seek(SeekFrom::Start(start)).map_err(es)?;
+                }
+                let mut buf = Vec::new();
+                f.take(max as u64).read_to_end(&mut buf).map_err(es)?;
+                Ok(buf)
+            }
+            Fs::Remote(r) => r.with_sftp(|s| {
+                let mut buf = Vec::new();
+                let limit = start.saturating_add(max as u64);
+                SftpReader::open_range(s.clone(), path, start, limit)?.take(max as u64).read_to_end(&mut buf)?;
                 Ok(buf)
             }),
         }
@@ -649,6 +730,31 @@ pub fn posix_join(dir: &str, name: &str) -> String {
         format!("{dir}{name}")
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+pub fn posix_normalize(path: &str) -> String {
+    let abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
     }
 }
 
@@ -793,6 +899,15 @@ mod tests {
     }
 
     #[test]
+    fn posix_path_normalize() {
+        assert_eq!(posix_normalize("/a/b/../c/./d"), "/a/c/d");
+        assert_eq!(posix_normalize("/../../etc//hosts"), "/etc/hosts");
+        assert_eq!(posix_normalize("/"), "/");
+        assert_eq!(posix_normalize("/a/.."), "/");
+        assert_eq!(posix_normalize("a/b/../c"), "a/c");
+    }
+
+    #[test]
     fn exec_limits() {
         #[cfg(unix)]
         {
@@ -853,7 +968,22 @@ mod remote_tests {
         assert_eq!(list.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["a.txt", "sub"]);
         assert!(list[1].1.dir && list[0].1.size == 6);
         assert_eq!(fs.read_head(&fs.join(&home, "a.txt"), 3).unwrap(), b"hel");
+        assert_eq!(fs.read_tail(&fs.join(&home, "a.txt"), 6, 3).unwrap(), b"lo\n");
         assert_eq!(fs.expand("~/sub").unwrap(), fs.join(&home, "sub"));
+        // Batch stat expands ~ and normalizes .. in one SFTP round-trip.
+        let batch = fs
+            .stat_many(&[
+                "~/a.txt".into(),
+                "~/sub/../sub/b.txt".into(),
+                "~/sub".into(),
+                "~/missing.txt".into(),
+            ])
+            .unwrap();
+        assert_eq!(batch.len(), 4);
+        assert!(batch[0].as_ref().is_some_and(|(p, m)| p == &fs.join(&home, "a.txt") && !m.dir));
+        assert!(batch[1].as_ref().is_some_and(|(p, m)| p == &fs.join(&home, "sub/b.txt") && !m.dir));
+        assert!(batch[2].as_ref().is_some_and(|(_, m)| m.dir));
+        assert!(batch[3].is_none());
         // Commands run in the directory, with quoting surviving the remote shell.
         let out = fs
             .exec(&fs.join(&home, "sub"), &["sh".into(), "-c".into(), "pwd; echo \"$0\"".into(), "it's".into()], Duration::from_secs(5), 4096, &|| false)

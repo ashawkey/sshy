@@ -339,6 +339,7 @@ pub fn run() {
             files::files_visible,
             files::files_list,
             files::files_stat,
+            files::files_stat_many,
             files::files_exists,
             files::files_mkdir,
             files::files_read,

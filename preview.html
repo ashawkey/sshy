@@ -58,13 +58,29 @@ function mockFiles(cmd, a) {
   const fail = q.get("filesfail");
   if (fail && a.host === fail) throw "Permission denied (publickey). — the file browser connects without prompts: use a key or ssh-agent";
   const name = (p) => p.split("/").pop();
+  const statOne = (raw) => {
+    const home = a.host === "@local" ? "/home/me" : "/home/dev";
+    const expanded = raw === "~" ? home : raw.startsWith("~/") ? `${home}/${raw.slice(2)}` : raw;
+    const parts = [];
+    for (const seg of expanded.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    const p = "/" + parts.join("/");
+    if (fsTree[p]) return { path: p, dir: true, size: 0, mtime: 0 };
+    const parent = "/" + parts.slice(0, -1).join("/");
+    const nm = parts[parts.length - 1];
+    if (nm && fsTree[parent]?.includes(nm)) {
+      return { path: p, dir: false, size: fsText[nm]?.length ?? 2048, mtime: Math.floor(now / 1000) - 3600 };
+    }
+    return null;
+  };
   switch (cmd) {
     case "files_visible": return null;
     case "files_home": return a.host === "@local" ? "/home/me" : "/home/dev";
-    case "files_stat": {
-      const p = a.path.replace(/^~/, "/home/dev");
-      return fsTree[p] ? { path: p, dir: true, size: 0, mtime: 0 } : null;
-    }
+    case "files_stat": return statOne(a.path);
+    case "files_stat_many": return (a.paths || []).map(statOne);
     case "files_list": {
       const p = a.path.replace(/^~/, "/home/dev");
       const items = fsTree[p];
@@ -81,8 +97,17 @@ function mockFiles(cmd, a) {
     }
     case "files_read": {
       const nm = name(a.path);
-      if (nm.endsWith(".png")) return { path: a.path, name: nm, size: PNG.length, mtime: Math.floor(now / 1000) - 60, kind: "image", mime: "image/png", text: null, truncated: false };
-      return { path: a.path, name: nm, size: (fsText[nm] ?? "").length, mtime: Math.floor(now / 1000) - 60, kind: "text", mime: null, text: fsText[nm] ?? "", truncated: false };
+      if (nm.endsWith(".png")) return { path: a.path, name: nm, size: PNG.length, mtime: Math.floor(now / 1000) - 60, kind: "image", mime: "image/png", text: null, truncated: false, tail: false };
+      if (nm === "train.log") {
+        const tail = !!a.tail;
+        return {
+          path: a.path, name: nm, size: 2_400_000, mtime: Math.floor(now / 1000) - 10,
+          kind: "text", mime: null,
+          text: tail ? "[step 41400] loss=0.0809\n[step 41500] loss=0.0798\n" : "[step 100] loss=1.4200\n[step 200] loss=1.1800\n",
+          truncated: true, tail,
+        };
+      }
+      return { path: a.path, name: nm, size: (fsText[nm] ?? "").length, mtime: Math.floor(now / 1000) - 60, kind: "text", mime: null, text: fsText[nm] ?? "", truncated: false, tail: false };
     }
     case "files_raw": return PNG.buffer;
     case "files_find": return { paths: Object.entries(fsTree).flatMap(([d, items]) => items.filter((n) => !n.endsWith("/")).map((n) => `${d}/${n}`.replace("/home/dev/projects/diffusion/", ""))).filter((p) => !p.startsWith("/")), truncated: false };
@@ -142,6 +167,39 @@ if (q.get("test") === "files") setTimeout(async () => {
   window.__writes = [];
   window.__app.cdInTerminal("gpu-node-01", "/home/dev/it's here");
   res.cd = window.__writes;
+  // Truncated file: head -> tail toggle, refresh, reveal in files, Mod+W closes viewer (not tab)
+  const tabsBefore = window.__app.tabs.length;
+  window.__app.files.openViewer({ host: "gpu-node-01", path: "/home/dev/projects/diffusion/logs/train.log" });
+  await sleep(200);
+  res.headBanner = document.querySelector(".viewer .banner")?.textContent?.replace(/\s+/g, " ").trim();
+  res.headText = document.querySelector(".viewer .code")?.textContent?.trim();
+  document.querySelector(".viewer .banner .link")?.click();
+  await sleep(200);
+  res.tailBanner = document.querySelector(".viewer .banner")?.textContent?.replace(/\s+/g, " ").trim();
+  res.tailText = document.querySelector(".viewer .code")?.textContent?.trim();
+  const readsBefore = window.__fileCalls.filter((c) => c === "files_read").length;
+  document.querySelector('.viewer button[aria-label="Refresh"]')?.click();
+  await sleep(150);
+  res.refreshed = window.__fileCalls.filter((c) => c === "files_read").length > readsBefore;
+  document.querySelector('.viewer button[aria-label="Reveal in Files"]')?.click();
+  await sleep(200);
+  res.revealedSelected = [...window.__app.files.of("gpu-node-01").selection];
+  // Mod+W closes viewer first without closing the tab
+  window.__app.runShortcut("closeTab");
+  await sleep(100);
+  res.closedViewerNotTab = !document.querySelector(".viewer") && window.__app.tabs.length === tabsBefore;
+  // Go to path via editable breadcrumbs
+  document.querySelector('.files button[aria-label="Go to path"]')?.click();
+  await sleep(60);
+  const pIn = document.querySelector(".files .path-input");
+  res.pathInputInitial = pIn?.value ?? null;
+  if (pIn) {
+    pIn.value = "~/projects";
+    pIn.dispatchEvent(new Event("input", { bubbles: true }));
+    pIn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  }
+  await sleep(150);
+  res.afterGoToPath = window.__app.files.of("gpu-node-01").root;
   const out = document.createElement("pre"); out.id = "filestest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
 }, 1500);
 if (q.get("split")) { // t1 | t2 in one tab (current session format)
@@ -293,11 +351,15 @@ if (q.get("test") === "ime") setTimeout(async () => {
 if (q.get("test") === "links") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const s1 = window.__app.sessions.get("t1");
+  s1.workdir = "~/projects/diffusion";
   s1.term.reset();
   s1.term.write(
     "\x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\n" +
     "\x1b]8;;file:///tmp/demo.txt\x07demo.txt\x1b]8;;\x07\r\n" +
-    "see [site](https://example.com/plain)\r\n"
+    "see [site](https://example.com/plain)\r\n" +
+    "\x1b]8;;file://gpu-node-01/home/dev/projects/diffusion/eval.py\x07eval.py\x1b]8;;\x07\r\n" +
+    "error in train.py:8: oops\r\n" +
+    "configs  logs/train.log  /home/dev/projects/diffusion/README.md\r\n"
   );
   await sleep(150);
   const screen = document.querySelector('.slot[style*="block"] .xterm-screen');
@@ -320,32 +382,69 @@ if (q.get("test") === "links") setTimeout(async () => {
   const afterRightClick = [...window.__opened];
   click(3, 0, 0); await sleep(30); // left-click opens
   const afterOscClick = [...window.__opened];
-  // Row 1: OSC 8 file:// link must NOT open or show tip
-  move(3, 1); await sleep(50);
-  const fileTip = tip.classList.contains("show") ? tip.textContent : null;
+  // Row 1: OSC 8 missing file:// link must NOT open or show tip
+  move(3, 1); await sleep(60);
+  const missingFileTip = tip.classList.contains("show") ? tip.textContent : null;
   click(3, 1, 0); await sleep(30);
-  const afterFileClick = [...window.__opened];
+  const afterMissingFileClick = { opened: [...window.__opened], viewer: window.__app.files.viewer };
   // Row 2: plain Markdown URL ("see [site](https://example.com/plain)")
   move(15, 2); await sleep(50);
   const plainTip = tip.classList.contains("show") ? tip.textContent : null;
   click(15, 2, 0); await sleep(30);
   const afterPlainClick = [...window.__opened];
+  // Row 3: OSC 8 existing file:// link opens preview viewer (never openUrl)
+  move(3, 3); await sleep(60);
+  const oscFileTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(3, 3, 0); await sleep(60);
+  const oscFileViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
+  window.__app.files.closeViewer(); await sleep(30);
+  // Row 4: plain relative file with :line ("error in train.py:8: oops")
+  move(12, 4); await sleep(60);
+  const relTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(12, 4, 0); await sleep(60);
+  const relViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
+  window.__app.files.closeViewer(); await sleep(30);
+  // Row 5: dir ("configs") ignored; subdir ("logs/train.log") and absolute ("/home/dev/.../README.md") work
+  move(2, 5); await sleep(60);
+  const dirTip = tip.classList.contains("show") ? tip.textContent : null;
+  move(12, 5); await sleep(60);
+  const subTip = tip.classList.contains("show") ? tip.textContent : null;
+  move(35, 5); await sleep(60);
+  const absTip = tip.classList.contains("show") ? tip.textContent : null;
+  click(35, 5, 0); await sleep(60);
+  const absViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
+  window.__app.files.closeViewer(); await sleep(30);
   // Move to empty area -> tip hides
-  move(3, 5); await sleep(50);
+  move(3, 7); await sleep(50);
   const tipAfterLeave = tip.classList.contains("show");
   const out = document.createElement("pre"); out.id = "linktest";
-  out.textContent = JSON.stringify({ oscTip, afterRightClick, afterOscClick, fileTip, afterFileClick, plainTip, afterPlainClick, tipAfterLeave });
+  out.textContent = JSON.stringify({
+    oscTip, afterRightClick, afterOscClick,
+    missingFileTip, afterMissingFileClick,
+    plainTip, afterPlainClick,
+    oscFileTip, oscFileViewer,
+    relTip, relViewer,
+    dirTip, subTip, absTip, absViewer,
+    tipAfterLeave,
+    openedCount: window.__opened.length,
+  });
   document.body.appendChild(out);
 }, 1500);
 if (q.get("menu")) setTimeout(() => {
-  const link = q.get("menu") === "link" ? "https://github.com/xtermjs/xterm.js/issues/5887" : null;
+  const m = q.get("menu");
+  const link = m === "link"
+    ? { kind: "web", url: "https://github.com/xtermjs/xterm.js/issues/5887" }
+    : m === "file"
+      ? { kind: "file", path: "/home/dev/projects/diffusion/train.py", line: 8 }
+      : null;
   window.__app.contextMenu = { termId: "t1", x: 520, y: 240, link };
 }, 900);
 if (q.get("test") === "menu") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const s1 = window.__app.sessions.get("t1");
+  s1.workdir = "~/projects/diffusion";
   s1.term.reset();
-  s1.term.write("\x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\nplain text\r\n");
+  s1.term.write("\x1b]8;;https://example.com/docs\x07Example Docs\x1b]8;;\x07\r\ntrain.py:8\r\nplain text\r\n");
   await sleep(150);
   const host = document.querySelector('.slot[style*="block"] .xterm-host');
   const screen = host.querySelector(".xterm-screen");
@@ -376,13 +475,26 @@ if (q.get("test") === "menu") setTimeout(async () => {
   await sleep(40);
   const copied = [...window.__copied];
   const closedAfterAction = !document.querySelector(".ctx-menu");
-  // 3. Clamp near bottom-right corner
+  // 3. Hover file link ("train.py:8") and right-click -> Preview File works
+  const fx = r.left + 3.5 * cw, fy = r.top + 1.5 * ch;
+  screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: fx, clientY: fy }));
+  await sleep(80);
+  host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: fx, clientY: fy }));
+  await sleep(60);
+  const fileHead = document.querySelector(".ctx-menu .url-head")?.textContent ?? null;
+  const fileMenuLabels = [...document.querySelectorAll(".ctx-menu .item")].slice(0, 3).map((b) => b.querySelector(".label")?.textContent);
+  [...document.querySelectorAll(".ctx-menu .item")].find((b) => b.querySelector(".label")?.textContent === "Preview File")?.click();
+  await sleep(60);
+  const previewFromMenu = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
+  window.__app.files.closeViewer();
+  await sleep(30);
+  // 4. Clamp near bottom-right corner
   host.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: window.innerWidth - 5, clientY: window.innerHeight - 5 }));
   await sleep(60);
   const mr = document.querySelector(".ctx-menu").getBoundingClientRect();
   const clamped = mr.right <= window.innerWidth - 7 && mr.bottom <= window.innerHeight - 7;
   const out = document.createElement("pre"); out.id = "menutest";
-  out.textContent = JSON.stringify({ plainItems, closedByEsc, urlHead, copied, closedAfterAction, clamped });
+  out.textContent = JSON.stringify({ plainItems, closedByEsc, urlHead, copied, closedAfterAction, fileHead, fileMenuLabels, previewFromMenu, clamped });
   document.body.appendChild(out);
 }, 1500);
 if (q.get("test") === "drag") setTimeout(async () => {
