@@ -16,6 +16,9 @@ and nothing else.
   like VS Code.
 - **Persistent tunnels** — local / remote forwards, or any command, kept running in the background and
   restarted on failure.
+- **File browser** — a panel per host (and this computer) with previews of code, Markdown, notebooks,
+  CSV, images, video, audio and PDF, fuzzy file finding, content search, git changes and history, and
+  uploads / downloads over SFTP. It connects only when you open it.
 - **Survives sleep** — after the system wakes up, tunnels restart immediately and terminals reconnect.
 - **Picks up where you left off** — open tabs and their scrollback are restored when you reopen sshy.
 - **Small** — a few MB, with light and dark themes that follow your system.
@@ -112,6 +115,29 @@ error and a log. Running local forwards get an **Open in browser** button. While
 whenever it exits (after 1, 5 and 10 seconds), restarts it right after the system wakes up, and starts it again
 with the app. If the third retry fails too, it stops with the error and waits for you to press **Restart**.
 
+### Files
+
+The **Files** button at the right of the tab bar (`Mod+O`) opens a panel next to the terminals. Each host has
+one file tree, shared by all of its tabs; this computer has one too. Nothing is connected or run until you
+open the panel, and a host's file connection closes again a couple of minutes after you stop using it.
+
+- **Go to the terminal's directory** (the ⌖ button, `Mod+J`) points the tree at the focused terminal's working
+  directory. The other way round, a folder's menu has **cd here in terminal** and **New terminal here**.
+- Click a file to preview it over the terminals (Esc closes): highlighted code, rendered Markdown and Jupyter
+  notebooks, CSV tables, images, video, audio and PDF. Text previews stop at 512 KB; anything else can be
+  opened with the system's default app (remote files are copied over first). `Mod+F` finds in the file,
+  `:42` jumps to line 42.
+- **Find file** (`Mod+P`) matches paths under the folder fuzzily (`git ls-files` in a repository).
+  **Search** looks inside files with ripgrep, or grep where `rg` is not installed.
+- **Git** runs only when you ask: **Check** lists staged, changed and untracked files and marks them in the
+  tree; a file's **Changes** and **History** tabs show its diff against HEAD and its commits.
+- **Upload** by dragging files from your desktop onto a folder (or with the folder's menu); **Download**
+  from a file's or folder's menu. Uploads and downloads replace existing files after asking.
+
+The file browser runs without prompts (`BatchMode=yes`), like tunnels: it needs key-based login. It shares one
+ssh connection per host (a ControlMaster under `/tmp/sshy-<uid>/`, except on Windows, or yours if your ssh
+config sets `ControlPath`).
+
 ### Alerts
 
 When a persistent command gives up, or a host's terminals stop reconnecting, sshy marks its app icon with the
@@ -150,7 +176,10 @@ shell).
 | Close pane (the tab with its last pane) | `Mod+W` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Mod+]` / `Mod+[` |
 | Jump to tab (1 = Persistent commands, 9 = last) | `Mod+1` … `Mod+9` |
-| Find in terminal | `Mod+F` |
+| Find in terminal (in the file viewer: find in file) | `Mod+F` |
+| Show / hide files | `Mod+O` |
+| Find file | `Mod+P` |
+| Files: go to the terminal's directory | `Mod+J` |
 | Quick switcher (tabs, hosts, persistent commands) | `Mod+K` |
 | Larger / smaller / default font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`⌘` on macOS) |
 | Copy / paste (Windows, Linux) | `Ctrl+Shift+C` / `Ctrl+Shift+V` |

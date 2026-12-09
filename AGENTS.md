@@ -16,6 +16,8 @@ src-tauri/                  Rust backend (Tauri 2)
   src/pty.rs                pseudo-terminals: local shell or `ssh <host>`, output streaming, foreground watch
   src/tunnels.rs            tunnel definitions, command building, supervision, persistence
   src/sshconfig.rs          ~/.ssh/config reader (host list for the sidebar)
+  src/files/                file browser: mod.rs (commands), fs.rs (local / remote Fs, exec, sessions),
+                            sftp.rs (minimal SFTP v3 client), parse.rs (git / rg / grep output)
   capabilities/default.json webview permissions
   tauri.conf.json           window, bundle (version lives here), macOS traffic-light position
 src/                        Svelte 5 frontend
@@ -34,6 +36,10 @@ src/                        Svelte 5 frontend
   lib/theme.ts              system/light/dark choice and change notifications
   lib/fontsize.ts           terminal font size: zoom steps, clamping, persistence
   lib/alert.ts              app-icon alert (badge / overlay / attention) for things that gave up
+  lib/files.svelte.ts       file browser state: per-host HostFiles, panel, viewer, transfers
+  lib/fileActions.ts        open / download / upload / context-menu items for files
+  lib/highlight.ts          highlight.js + Markdown / notebook rendering (lazy chunk, loaded by the viewer)
+  lib/filetype.ts, fuzzy.ts, diff.ts, csv.ts, paths.ts, find.ts   pure helpers of the file browser
 tests/                      unit tests for the pure TS modules (node --test)
 preview.html                browser harness with a mocked backend (see below)
 site/                       GitHub Pages landing page
@@ -52,6 +58,10 @@ site/                       GitHub Pages landing page
 | terminals | `pty_spawn`, `pty_write`, `pty_write_binary`, `pty_resize`, `pty_kill`, `pty_kill_all` |
 | tunnels | `tunnels_get`, `tunnel_upsert`, `tunnel_delete`, `tunnel_set_enabled`, `tunnel_restart`, `tunnel_logs`, `tunnel_preview` |
 | key/value store | `store_read`, `store_write`, `store_remove` |
+| files | `files_home`, `files_visible`, `files_list`, `files_stat`, `files_exists`, `files_mkdir`, `files_read`, `files_raw`, `files_open_local`, `files_transfer`, `files_cancel`, `files_find`, `files_search` |
+| git | `git_status`, `git_diff`, `git_log` |
+
+(`files` / `git` commands are wrapped in `api.ts`'s `files` object.)
 
 **Events** to the webview: `tunnel-status` (one `TunnelStatus` per change) and `system-resumed`.
 
@@ -125,6 +135,38 @@ This startup cleanup assumes one sshy at a time: `tauri-plugin-single-instance` 
 depth-limited) and lists concrete `Host` aliases in file order, with `HostName`/`User`/`Port`/`ProxyJump`
 (first value wins, as in ssh). Wildcard patterns and `Match` blocks are skipped. It only feeds the sidebar;
 connecting is always `ssh <alias>`.
+
+**`files/` — file browser.** Every command takes a `host`: `@local` is this computer (`std::fs`, programs
+run locally), anything else an ssh alias (`Fs::Remote`). Both sides share limits and parsers.
+
+- *Lazy sessions.* A `Remote` connects on its first request: `ssh … -s <host> sftp`, spoken by `sftp.rs` (an
+  SFTP v3 client multiplexing requests by id over the child's stdin/stdout, 32 KiB chunks, 32 in flight;
+  `posix-rename@openssh.com` for replacing renames). Commands (git, rg, grep, find) run as
+  `ssh … <host> "cd '<dir>' && exec <argv…>"` with every word `sh_quote`d; exit 127 means "not installed",
+  255 an ssh failure. The shared options are `BatchMode=yes`, `ConnectTimeout=10`, keep-alives,
+  `ClearAllForwardings=yes` (never fight the user's tunnels), `RemoteCommand=none`, `RequestTTY=no`, plus
+  `ControlMaster=auto`, `ControlPath=/tmp/sshy-<uid>/%C`, `ControlPersist=60` unless `ssh -G` shows the user's
+  own `ControlPath` (none on Windows). The reaper thread (every 15 s) closes sessions unused for 2 minutes,
+  except the host the panel shows (`files_visible`); `on_resume` drops all sessions (the next request
+  reconnects); `shutdown` (`RunEvent::Exit`) closes them and sends `ssh -O exit` to our masters. A request
+  that fails because the session died is retried once on a fresh one.
+- *Limits.* Listings stop at 2000 entries; `files_read` returns `text` (first 512 KiB, `truncated`) unless
+  the extension says image / video / audio / pdf or the first 8 KiB have a NUL or invalid UTF-8 (`binary`);
+  `files_raw` returns bytes (`ipc::Response`) up to the caller's `max` (≤ 256 MiB); the viewer turns them into
+  blob URLs (images ≤ 32 MiB, other media ≤ 160 MiB). `files_open_local` copies remote files (≤ 1 GiB) to
+  `<cache>/open/<host>/…` and opens them with the system app.
+- *Transfers.* `files_transfer(from, to, sources, destDir, destName)` copies files or folders (recursively,
+  not following linked folders, ≤ 20 000 files) between `@local` and a host, writing `.<name>.sshy-part`
+  then renaming over the target; progress via a `Channel<TransferEvent>`, cancelled by `files_cancel`.
+- *Search.* `files_find` lists paths for fuzzy finding (`git ls-files --cached --others --exclude-standard`,
+  else a walk / `find` that prunes `.git`, `node_modules`, …; ≤ 200 000). `files_search` runs
+  `rg --json --no-config --hidden --glob !.git --max-count 50 --max-filesize 1M …`, falling back to
+  `grep -rIn --null` (ranges then come from the `regex` crate); 1000 matches / 300 files / 50 per file, 8 s;
+  a newer search on the host cancels the previous one (per-host generation counter).
+- *Git* only runs on request: `git_status` (`rev-parse --show-toplevel`, `status --porcelain=v1 -z --branch
+  --untracked-files=all`, `diff --numstat -z HEAD`; ≤ 500 changes), `git_diff` (`cat-file blob HEAD:./<name>`
+  vs the file, or `<c>^:<path>` vs `<c>:<path>` for a commit; both texts are returned and diffed in the
+  webview), `git_log` (`log --follow -n100 --name-only` with `%x1e`/`%x1f` separators).
 
 **`lib.rs` — the rest.**
 
@@ -221,6 +263,22 @@ docks). When the count grows while the window is unfocused it also calls `reques
 bounce on macOS, the orange taskbar flash until focused on Windows, the urgency hint on Linux. Focusing the
 window cancels the request. The permissions for these are in `capabilities/default.json`.
 
+**File browser** — `app.files` (`FilesState`, `lib/files.svelte.ts`) holds one `HostFiles` per host, created
+on first use and shared by the host's tabs: root folder, open folders (lazy listings, re-listed by Refresh
+only), selection, fuzzy-find index (30 s TTL, built on the first query), search and git state. The panel is
+the third grid column of `App.svelte` (resizable, width in `session.json` with each host's root and open
+folders); it always starts closed, and opening it (`toggleFiles`) is what calls `start` and connects. Sync
+(`syncFilesToTerminal`) resolves the focused terminal's `workdir` (`~` via `files_home`) and stats it;
+`cdInTerminal` types `cd -- '<dir>'` (PowerShell: `Set-Location -LiteralPath`) only when
+`TermSession.atPrompt`. `FileViewer` overlays the terminal area (Esc closes, `Mod+F` finds in it via the CSS
+Custom Highlight API, `:N` jumps to a line); it lazy-loads `lib/highlight.ts`. Markdown is rendered with
+`marked` with raw HTML escaped, links limited to http(s)/mailto/anchors (relative links open in the viewer)
+and local images loaded as blobs. Code is highlighted as a whole file (≤ 200 000 chars), split per line and
+rendered in 200-line chunks with `content-visibility: auto`. Diffs use the `diff` package (1 s timeout) with
+unchanged runs folded to 3 lines of context. Syntax colours are `--syn-*` tokens in `app.css`. Uploads come
+from the native file dialog (`tauri-plugin-dialog`) or OS drag and drop (`onDragDropEvent`, rows carry
+`data-drop-dir`). Context menus reuse `ContextMenu.svelte` with an `items` list (`ItemsContextMenu`).
+
 **Persistence** — `store/session.json` holds the layout (selected host, `hostOrder`, `terms` with their last
 `workdir` — the local shell's `Cwd` or the ssh prompt's `promptCwd` —, `tabs` with their split trees, active
 tab per host), written 300 ms after changes. `restoreSession` also reads older files: before split panes
@@ -257,7 +315,8 @@ npm install
 npm run tauri dev      # app with hot reload (Rust changes rebuild and restart it)
 npm run check          # svelte-check (types + a11y)
 npm test               # TS unit tests: tests/*.test.mts
-npm run test:rust      # cargo test (ssh normalisation, config parsing, UTF-8 decoding)
+npm run test:rust      # cargo test (ssh normalisation, config parsing, UTF-8 decoding, SFTP against the
+                       # local sftp-server and a fake `ssh`, git / rg parsing)
 npm run build          # frontend only (vite)
 ```
 
@@ -282,8 +341,12 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `history=1` | tab `t1` has saved scrollback |
 | `split=1` | `t1` and `t2` are panes of one tab |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
-| `test=keys` / `ime` / `links` / `menu` / `drag` / `title` / `input` / `zoom` / `split` | scripted checks that append JSON results to the DOM |
+| `test=keys` / `ime` / `links` / `menu` / `drag` / `title` / `input` / `zoom` / `split` / `files` | scripted checks that append JSON results to the DOM |
 | `report=<ms>` | dump host reconnect state, spawn timings, `app.problems` and app-icon calls after that time |
+| `files=1` | open the file panel (mock tree under `/home/dev/projects/diffusion`) |
+| `open=<name>` [`&tab=changes`/`history`] | open that file of the mock tree in the viewer |
+| `filesfail=<host>` | every file request to the host fails with a permission error |
+| `test=files` | scripted file-browser check (lazy start, tree, viewer, fuzzy find, lazy git, sync, cd) |
 
 Example: `google-chrome --headless=new --virtual-time-budget=100000 --dump-dom
 "http://localhost:1420/preview.html?view=term&fail=gpu-node-01&report=90000"` runs the full reconnect schedule
@@ -332,7 +395,7 @@ re-tagging.
 
 ## Conventions
 
-- Keep the app minimal: terminal, ssh, tunnels. Features that need a remote agent are out of scope.
+- Keep the app minimal: terminal, ssh, tunnels, a read-only file browser (no editing). Features that need a remote agent are out of scope.
 - Delegate to the system `ssh`; don't add an SSH library.
 - Logic worth testing goes into a pure module in `src/lib/` with tests in `tests/`, or into Rust unit tests.
 - UI follows the token system in `app.css` (no hard-coded colours that break dark mode); check both themes (and

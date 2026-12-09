@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { app, type TerminalContextMenu } from "../lib/app.svelte";
+  import { app, type ItemsContextMenu, type TerminalContextMenu } from "../lib/app.svelte";
   import Icon from "./Icon.svelte";
 
-  let { menu }: { menu: TerminalContextMenu } = $props();
+  let { menu }: { menu: TerminalContextMenu | ItemsContextMenu } = $props();
 
   type ActionEntry = {
     kind: "action";
@@ -25,6 +25,15 @@
   const mac = $derived(app.platform === "macos");
 
   const entries = $derived.by<Entry[]>(() => {
+    if ("items" in menu) {
+      const list: Entry[] = [];
+      if (menu.title) list.push({ kind: "url", id: "title", text: menu.title });
+      for (const it of menu.items) {
+        if (it.sep && list.length) list.push({ kind: "sep", id: `sep-${it.id}` });
+        list.push({ kind: "action", ...it });
+      }
+      return list;
+    }
     const s = app.sessions.get(menu.termId);
     const hasSelection = s?.term.hasSelection() ?? false;
     const list: Entry[] = [];
@@ -112,9 +121,9 @@
   });
 
   function close(refocus = false) {
-    const id = menu.termId;
+    const id = "termId" in menu ? menu.termId : null;
     app.closeContextMenu();
-    if (refocus) app.sessions.get(id)?.focus();
+    if (refocus && id) app.sessions.get(id)?.focus();
   }
 
   function invoke(entry: ActionEntry) {

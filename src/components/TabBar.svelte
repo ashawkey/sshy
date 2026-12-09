@@ -64,6 +64,16 @@
     <Icon name={app.selected === LOCAL ? "terminal" : "server"} size={13} />
     {app.selected === LOCAL ? "local" : app.selected}
   </span>
+  <button
+    class="icon-btn files-btn"
+    class:active={app.files.open}
+    onclick={() => app.toggleFiles()}
+    title="{app.files.open ? 'Hide' : 'Show'} files ({mac ? '⌘O' : 'Ctrl+Shift+O'})"
+    aria-label="Toggle file browser"
+    aria-pressed={app.files.open}
+  >
+    <Icon name="files" size={16} />
+  </button>
 </div>
 
 <style>
@@ -147,7 +157,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 0 10px;
+    padding: 0 6px 0 10px;
     max-width: 30%;
     overflow: hidden;
     white-space: nowrap;

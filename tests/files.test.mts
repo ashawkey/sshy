@@ -1,0 +1,65 @@
+import { fuzzyFilter, fuzzyMatch, markRuns, rangeRuns } from "../src/lib/fuzzy.ts";
+import { diffRows, foldRows, diffStats, splitRows } from "../src/lib/diff.ts";
+import { parseCsv } from "../src/lib/csv.ts";
+import { languageFor, fileIcon, formatSize, csvDelimiter } from "../src/lib/filetype.ts";
+import { resolveWorkdir, joinPath, relativeTo, baseName, parentPath, tildePath, cdCommand } from "../src/lib/paths.ts";
+
+let fail = 0;
+const t = (n: string, g: unknown, w: unknown) => {
+  const ok = JSON.stringify(g) === JSON.stringify(w);
+  if (!ok) fail++;
+  console.log(ok ? "ok  " : "FAIL", n, ok ? "" : JSON.stringify({ g, w }));
+};
+
+// fuzzy
+t("subsequence", fuzzyMatch("src/lib/app.svelte.ts", "app")?.positions, [8, 9, 10]);
+t("no match", fuzzyMatch("src/main.ts", "xyz"), null);
+t("file name first", fuzzyFilter(["app/main.rs", "src/app.ts", "a/p/p.txt"], "app").map((h) => h.path)[0], "src/app.ts");
+t("limit", fuzzyFilter(["a1", "a2", "a3"], "a", 2).length, 2);
+t("empty query", fuzzyMatch("x", "")?.positions, []);
+t("runs", markRuns("abc", [1]), [{ text: "a", hit: false }, { text: "b", hit: true }, { text: "c", hit: false }]);
+t("range runs", rangeRuns("hello world", [[6, 11]]), [{ text: "hello ", hit: false }, { text: "world", hit: true }]);
+
+// diff
+const rows = diffRows("a\nb\nc\n", "a\nB\nc\nd\n");
+t("diff kinds", rows.map((r) => r.kind), ["same", "del", "add", "same", "add"]);
+t("diff numbers", rows.map((r) => ("oldNo" in r ? [r.oldNo, r.newNo] : null)), [[1, 1], [2, null], [null, 2], [3, 3], [null, 4]]);
+t("stats", diffStats(rows), { added: 2, removed: 1 });
+const long = Array.from({ length: 30 }, (_, i) => `l${i}`).join("\n") + "\n";
+const folded = foldRows(diffRows(long, long.replace("l15\n", "X\n")));
+t("folded", folded.map((r) => (r.kind === "gap" ? `gap${r.count}` : r.kind)).join(","),
+  "gap12,same,same,same,del,add,same,same,same,gap11");
+t("open gap", foldRows(diffRows(long, long.replace("l15\n", "X\n")), new Set([0])).filter((r) => r.kind === "gap").length, 1);
+
+const sp = splitRows(diffRows("a\nb\nc\n", "a\nB\nC\nD\n"));
+t("split pairs", sp.map((r) => (r.kind === "pair" ? `${r.left.kind}:${r.right.kind}` : "gap")), ["same:same", "del:add", "del:add", "empty:add"]);
+
+// csv
+t("csv", parseCsv('a,b\n"x, y","say ""hi"""\r\n1,2').rows, [["a", "b"], ["x, y", 'say "hi"'], ["1", "2"]]);
+t("csv limit", parseCsv("1\n2\n3\n", ",", 2), { rows: [["1"], ["2"]], truncated: true });
+t("tsv", parseCsv("a\tb\n", "\t").rows, [["a", "b"]]);
+
+// filetype
+t("lang ext", languageFor("main.rs"), "rust");
+t("lang name", languageFor("Dockerfile"), "dockerfile");
+t("lang none", languageFor("notes.xyz"), null);
+t("icon", [fileIcon("a.png", false), fileIcon("x", true), fileIcon("a.bin", false)], ["image", "folder", "file"]);
+t("size", [formatSize(10), formatSize(1536), formatSize(5 * 1024 * 1024)], ["10 B", "1.5 KB", "5.0 MB"]);
+t("csv delim", [csvDelimiter("a.CSV"), csvDelimiter("a.tsv"), csvDelimiter("a.txt")], [",", "\t", null]);
+
+// paths
+t("workdir ~", resolveWorkdir("~/proj", "/home/me"), "/home/me/proj");
+t("workdir home", resolveWorkdir("~", "/home/me"), "/home/me");
+t("workdir abs", resolveWorkdir("/var/log", "/home/me"), "/var/log");
+t("workdir relative", resolveWorkdir("proj", "/home/me"), null);
+t("workdir win", resolveWorkdir("~\\code", "C:\\Users\\me"), "C:\\Users\\me\\code");
+t("join", [joinPath("/", "a"), joinPath("/x", "a"), joinPath("C:\\", "a")], ["/a", "/x/a", "C:\\a"]);
+t("relative", [relativeTo("/a", "/a/b/c"), relativeTo("/a", "/a"), relativeTo("/a", "/ab"), relativeTo("/", "/x")], ["b/c", "", null, "x"]);
+t("base", [baseName("/a/b.txt"), baseName("/"), baseName("C:\\x\\y")], ["b.txt", "/", "y"]);
+t("parent", [parentPath("/a/b"), parentPath("/a"), parentPath("/"), parentPath("C:\\x"), parentPath("C:\\")], ["/a", "/", null, "C:\\", null]);
+t("tilde", [tildePath("/home/me/x", "/home/me"), tildePath("/etc", "/home/me")], ["~/x", "/etc"]);
+t("cd", cdCommand("/it's", false), "cd -- '/it'\\''s'");
+t("cd pwsh", cdCommand("C:\\it's", true), "Set-Location -LiteralPath 'C:\\it''s'");
+
+console.log(fail ? `${fail} failed` : "all passed");
+if (fail) process.exit(1);

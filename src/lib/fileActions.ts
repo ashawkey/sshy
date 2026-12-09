@@ -1,0 +1,125 @@
+/** File browser actions shared by the panel, search, git view and viewer. */
+import { open as openDialog, save as saveDialog, ask } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { app, LOCAL, type MenuItem } from "./app.svelte";
+import { files as api, type FileEntry } from "./api";
+import { errText } from "./files.svelte";
+import { baseName, parentPath } from "./paths";
+
+const isMac = navigator.userAgent.includes("Mac");
+
+export function copyText(text: string) {
+  void writeText(text).catch(() => {});
+}
+
+export function openFile(host: string, path: string, line?: number, tab?: "file" | "changes" | "history") {
+  app.files.openViewer({ host, path, line, tab });
+}
+
+export async function openWithSystem(host: string, path: string) {
+  try {
+    await api.openLocal(host, path);
+  } catch (e) {
+    app.showToast(errText(e));
+  }
+}
+
+export async function reveal(path: string) {
+  await revealItemInDir(path).catch((e) => app.showToast(errText(e)));
+}
+
+/** Download remote files / folders to this computer (asks where). */
+export async function download(host: string, paths: string[], dirs: boolean) {
+  if (!paths.length) return;
+  try {
+    if (paths.length === 1 && !dirs) {
+      const dest = await saveDialog({ defaultPath: baseName(paths[0]), title: "Download" });
+      if (!dest) return;
+      const dir = parentPath(dest);
+      if (!dir) return;
+      app.files.transfer(host, "down", host, LOCAL, paths, dir, baseName(dest));
+      return;
+    }
+    const dir = await openDialog({ directory: true, title: `Download ${paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`} into…` });
+    if (typeof dir !== "string") return;
+    const names = paths.map((p) => baseName(p));
+    const existing = await api.exists(LOCAL, dir, names);
+    if (existing.length && !(await confirmReplace(existing))) return;
+    app.files.transfer(host, "down", host, LOCAL, paths, dir, null);
+  } catch (e) {
+    app.showToast(errText(e));
+  }
+}
+
+async function confirmReplace(existing: string[]): Promise<boolean> {
+  const list = existing.slice(0, 5).join(", ") + (existing.length > 5 ? ` and ${existing.length - 5} more` : "");
+  return ask(`${list} already exist${existing.length === 1 ? "s" : ""}. Replace?`, { title: "Replace", kind: "warning" });
+}
+
+/** Upload local files / folders (`localPaths`, or picked) into `dir` on `host`. */
+export async function upload(host: string, dir: string, localPaths?: string[], folders = false) {
+  try {
+    let paths = localPaths;
+    if (!paths) {
+      const picked = await openDialog({ multiple: true, directory: folders, title: `Upload into ${baseName(dir)}` });
+      if (!picked) return;
+      paths = Array.isArray(picked) ? picked : [picked];
+    }
+    if (!paths.length) return;
+    const existing = await api.exists(host, dir, paths.map((p) => baseName(p)));
+    if (existing.length && !(await confirmReplace(existing))) return;
+    const f = app.files.of(host);
+    app.files.transfer(host, "up", LOCAL, host, paths, dir, null, () => void f.reloadFolder(dir));
+  } catch (e) {
+    app.showToast(errText(e));
+  }
+}
+
+/** Context-menu items for one or more entries. */
+export function entryMenu(host: string, entry: FileEntry, selected: FileEntry[]): MenuItem[] {
+  const f = app.files.of(host);
+  const local = host === LOCAL;
+  const multi = selected.length > 1 && selected.some((s) => s.path === entry.path);
+  if (multi) {
+    return [
+      ...(local
+        ? []
+        : [{ id: "dl", label: `Download ${selected.length} items…`, icon: "download", run: () => void download(host, selected.map((s) => s.path), true) }]),
+      { id: "copy-paths", label: "Copy paths", icon: "copy", run: () => copyText(selected.map((s) => s.path).join("\n")) },
+      { id: "clear", label: "Clear selection", icon: "close", sep: true, run: () => f.clearSelection() },
+    ];
+  }
+  const items: MenuItem[] = [];
+  if (entry.dir) {
+    items.push(
+      { id: "root", label: "Open as root", icon: "folderOpen", run: () => void f.setRoot(entry.path) },
+      { id: "cd", label: "cd here in terminal", icon: "command", run: () => app.cdInTerminal(host, entry.path) },
+      { id: "term", label: "New terminal here", icon: "terminal", run: () => app.newTabIn(host, entry.path) },
+      { id: "up", label: local ? "Copy files here…" : "Upload files here…", icon: "upload", sep: true, run: () => void upload(host, entry.path) },
+      { id: "upd", label: local ? "Copy folder here…" : "Upload folder here…", icon: "upload", run: () => void upload(host, entry.path, undefined, true) },
+      { id: "mkdir", label: "New folder…", icon: "folderPlus", run: () => app.files.startMkdir(host, entry.path) },
+    );
+    if (!local) items.push({ id: "dl", label: "Download folder…", icon: "download", run: () => void download(host, [entry.path], true) });
+    items.push({ id: "git", label: "Check git status here", icon: "git", sep: true, run: () => {
+      f.view = "git";
+      void f.checkGit(entry.path);
+    } });
+  } else {
+    items.push(
+      { id: "open", label: "Open", icon: "eye", run: () => openFile(host, entry.path) },
+      { id: "sys", label: "Open with default app", icon: "external", run: () => void openWithSystem(host, entry.path) },
+      { id: "changes", label: "Show changes", icon: "git", sep: true, run: () => openFile(host, entry.path, undefined, "changes") },
+      { id: "history", label: "File history", icon: "history", run: () => openFile(host, entry.path, undefined, "history") },
+    );
+    if (!local) items.push({ id: "dl", label: "Download…", icon: "download", sep: true, run: () => void download(host, [entry.path], false) });
+    const parent = parentPath(entry.path);
+    if (parent) items.push({ id: "cd", label: "cd to its folder in terminal", icon: "command", sep: local, run: () => app.cdInTerminal(host, parent) });
+  }
+  if (local) items.push({ id: "reveal", label: isMac ? "Reveal in Finder" : "Show in file manager", icon: "folder", sep: true, run: () => void reveal(entry.path) });
+  items.push(
+    { id: "copy-path", label: "Copy path", icon: "copy", sep: !local, run: () => copyText(entry.path) },
+    { id: "copy-name", label: "Copy name", icon: "copy", run: () => copyText(entry.name) },
+  );
+  return items;
+}

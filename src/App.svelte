@@ -8,6 +8,10 @@
   import QuickSwitcher from "./components/QuickSwitcher.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import Panes from "./components/Panes.svelte";
+  import FilesPanel from "./components/FilesPanel.svelte";
+  import FileViewer from "./components/FileViewer.svelte";
+  import { FILES_DEFAULT_W } from "./lib/files.svelte";
+  import { files as filesApi } from "./lib/api";
 
   onMount(() => {
     void app.init();
@@ -38,16 +42,23 @@
     return () => clearInterval(t);
   });
 
+  // The backend keeps the session of the host the file panel shows; others close when idle.
+  $effect(() => {
+    void filesApi.visible(app.files.open ? app.selected : null).catch(() => {});
+  });
+
   // Sidebar drag-to-resize state.
   let resizing = $state(false);
-  function startResize(e: PointerEvent) {
-    if (e.button !== 0 || app.sidebarCollapsed) return;
+  function startResize(e: PointerEvent, side: "left" | "right" = "left") {
+    if (e.button !== 0) return;
+    if (side === "left" && app.sidebarCollapsed) return;
     e.preventDefault();
     resizing = true;
     const startX = e.clientX;
-    const startW = app.sidebarWidth;
+    const startW = side === "left" ? app.sidebarWidth : app.files.width;
     const onMove = (ev: PointerEvent) => {
-      app.setSidebarWidth(startW + (ev.clientX - startX));
+      if (side === "left") app.setSidebarWidth(startW + (ev.clientX - startX));
+      else app.files.setWidth(startW - (ev.clientX - startX));
     };
     const onUp = () => {
       resizing = false;
@@ -64,7 +75,7 @@
   $effect(() => {
     const visible = app.visible;
     const focused = app.focused;
-    const modalOpen = Boolean(app.editing || app.quickSwitchOpen);
+    const modalOpen = Boolean(app.editing || app.quickSwitchOpen || app.files.viewer);
     for (const t of app.terms) {
       app.sessions.get(t.id)?.setVisible(visible.has(t.id));
     }
@@ -81,9 +92,11 @@
 <div
   class="app"
   class:collapsed={app.sidebarCollapsed}
+  class:files-open={app.files.open}
   class:resizing
   class:tab-dragging={app.tabDrag !== null}
   style:--sidebar-w="{app.sidebarCollapsed ? 0 : app.sidebarWidth}px"
+  style:--files-w="{app.files.open ? app.files.width : 0}px"
 >
   <div class="sidebar-wrap">
     <Sidebar />
@@ -102,13 +115,38 @@
 
   <main>
     <TabBar />
-    <div class="content glass" class:terminal={app.activeTab !== null}>
+    <div class="content glass" class:terminal={app.activeTab !== null || app.files.viewer !== null}>
       <Panes {now} />
       {#if !app.activeTab}
         <TunnelsPanel />
       {/if}
+      {#if app.files.viewer}
+        {#key app.files.viewer.host}
+          <FileViewer />
+        {/key}
+      {/if}
+      {#if app.toast}
+        <div class="toast" role="status">{app.toast}</div>
+      {/if}
     </div>
   </main>
+
+  {#if app.files.open}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="resizer right"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize file panel"
+      onpointerdown={(e) => startResize(e, "right")}
+      ondblclick={() => app.files.setWidth(FILES_DEFAULT_W)}
+    ></div>
+  {/if}
+  <div class="files-wrap">
+    {#if app.files.open}
+      <FilesPanel />
+    {/if}
+  </div>
 </div>
 
 {#if app.editing}
@@ -128,20 +166,29 @@
 {/if}
 
 <style>
+  /* Gaps live in main's margins, so a closed side column takes no space. */
   .app {
     --sidebar-w: 272px;
+    --files-w: 0px;
     position: relative;
     display: grid;
-    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
-    gap: 10px;
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--files-w);
     height: 100%;
     padding: 10px;
     transition: grid-template-columns 0.22s cubic-bezier(0.3, 1, 0.4, 1);
   }
-  .app.collapsed {
-    gap: 0;
+  main {
+    margin-left: 10px;
+    transition: margin 0.22s cubic-bezier(0.3, 1, 0.4, 1);
   }
-  .app.resizing {
+  .app.collapsed main {
+    margin-left: 0;
+  }
+  .app.files-open main {
+    margin-right: 10px;
+  }
+  .app.resizing,
+  .app.resizing main {
     transition: none;
     cursor: col-resize;
     user-select: none;
@@ -180,9 +227,45 @@
     background: transparent;
     transition: background 0.15s;
   }
+  .resizer.right {
+    left: auto;
+    right: calc(10px + var(--files-w));
+  }
   .resizer:hover::after,
   .app.resizing .resizer::after {
     background: var(--accent);
+  }
+  .files-wrap {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  .files-wrap > :global(.files) {
+    flex: 1;
+    min-width: 0;
+  }
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    z-index: 20;
+    transform: translateX(-50%);
+    max-width: min(560px, calc(100% - 32px));
+    padding: 7px 14px;
+    border-radius: 11px;
+    background: var(--popover);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+    color: var(--text);
+    font-size: 12.5px;
+    animation: toast-in 0.15s ease-out;
+  }
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 6px);
+    }
   }
 
   main {

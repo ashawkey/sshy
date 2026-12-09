@@ -15,6 +15,9 @@
     "core:window:allow-set-overlay-icon",
     "core:window:allow-request-user-attention",
     "opener:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "dialog:allow-message",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"
   ]

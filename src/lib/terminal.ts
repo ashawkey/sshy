@@ -330,6 +330,22 @@ export class TermSession {
     return this.target.kind === "ssh";
   }
 
+  /** The shell is waiting at its prompt (nothing else owns the terminal). */
+  get atPrompt(): boolean {
+    if (this.state !== "connected" || this.term.buffer.active.type !== "normal") return false;
+    return this.isSsh ? this.cmd === null : !this.programRunning;
+  }
+
+  /** Type a command line at the prompt and run it. */
+  runCommand(line: string) {
+    if (!this.ptyId || !this.atPrompt) return false;
+    // Ctrl-U first clears anything half-typed (POSIX shells; not PowerShell).
+    const clear = isWin && !this.isSsh ? "" : "\x15";
+    void api.ptyWrite(this.ptyId, clear + line + "\r").catch(() => {});
+    this.term.focus();
+    return true;
+  }
+
   /** Put the terminal into `container` (opening xterm on first attach). */
   attach(container: HTMLElement) {
     if (this.el.parentElement !== container) container.appendChild(this.el);

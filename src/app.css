@@ -40,6 +40,16 @@
   --red: #e5383b;
   --purple: #8e5cf0;
 
+  /* Syntax colours (file viewer), GitHub-like. */
+  --syn-keyword: #cf222e;
+  --syn-string: #0a3069;
+  --syn-number: #0550ae;
+  --syn-comment: #6e7781;
+  --syn-title: #8250df;
+  --syn-type: #953800;
+  --syn-attr: #0550ae;
+  --syn-tag: #116329;
+
   --radius: 20px;
   --radius-md: 14px;
   --radius-sm: 10px;
@@ -76,6 +86,14 @@
     --orange: #ffad33;
     --red: #ff6166;
     --purple: #b28bff;
+    --syn-keyword: #ff7b72;
+    --syn-string: #a5d6ff;
+    --syn-number: #79c0ff;
+    --syn-comment: #8b949e;
+    --syn-title: #d2a8ff;
+    --syn-type: #ffa657;
+    --syn-attr: #79c0ff;
+    --syn-tag: #7ee787;
   }
 }
 
@@ -108,6 +126,14 @@
   --orange: #ffad33;
   --red: #ff6166;
   --purple: #b28bff;
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-number: #79c0ff;
+  --syn-comment: #8b949e;
+  --syn-title: #d2a8ff;
+  --syn-type: #ffa657;
+  --syn-attr: #79c0ff;
+  --syn-tag: #7ee787;
 }
 
 * {
@@ -389,4 +415,85 @@ textarea::placeholder {
 }
 .term-link-tip.show {
   opacity: 1;
+}
+
+/* ---------- syntax highlighting (highlight.js classes) ---------- */
+
+.hljs-keyword,
+.hljs-doctag,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-variable.language_,
+.hljs-selector-tag {
+  color: var(--syn-keyword);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string {
+  color: var(--syn-string);
+}
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-operator {
+  color: var(--syn-number);
+}
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: var(--syn-comment);
+}
+.hljs-comment {
+  font-style: italic;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: var(--syn-title);
+}
+.hljs-section {
+  font-weight: 600;
+}
+.hljs-type,
+.hljs-built_in,
+.hljs-title.class_,
+.hljs-class .hljs-title {
+  color: var(--syn-type);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-params,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: var(--syn-attr);
+}
+.hljs-name,
+.hljs-tag,
+.hljs-selector-pseudo {
+  color: var(--syn-tag);
+}
+.hljs-addition {
+  color: var(--green);
+}
+.hljs-deletion {
+  color: var(--red);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 650;
+}
+
+/* Find in the file viewer (CSS Custom Highlight API). */
+::highlight(sshy-find) {
+  background-color: color-mix(in srgb, var(--orange) 30%, transparent);
+}
+::highlight(sshy-find-current) {
+  background-color: var(--orange);
+  color: #000;
 }

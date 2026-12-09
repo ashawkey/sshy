@@ -30,6 +30,120 @@ if (q.get("minimal")) { // README / site screenshot: one terminal tab, no tunnel
   layout.tabs = layout.tabs.filter((t) => t.id === "t1");
   defs.length = 0;
 }
+// ---- mock file system for the file browser (files=1 opens the panel)
+const TRAIN_PY = `import torch\nfrom torch import nn\n\n\ndef main(lr: float = 1.2e-4, steps: int = 50_000) -> None:\n    """Train the diffusion model."""\n    model = nn.Linear(16, 16).cuda()\n    opt = torch.optim.AdamW(model.parameters(), lr=lr)\n    for step in range(steps):\n        loss = model(torch.randn(8, 16).cuda()).pow(2).mean()\n        opt.zero_grad()\n        loss.backward()\n        opt.step()\n        if step % 100 == 0:\n            print(f"[step {step}] loss={loss.item():.4f}")\n\n\nif __name__ == "__main__":\n    main()\n`;
+const fsTree = {
+  "/home/dev": ["projects/"],
+  "/home/dev/projects": ["diffusion/"],
+  "/home/dev/projects/diffusion": ["configs/", "data/", "logs/", ".git/", "README.md", "train.py", "eval.py", "requirements.txt", "metrics.csv", "sample.png", ".env"],
+  "/home/dev/projects/diffusion/configs": ["base.yaml", "large.yaml"],
+  "/home/dev/projects/diffusion/logs": ["train.log"],
+  "/home/dev/projects/diffusion/data": [],
+};
+const fsText = {
+  "README.md": "# Diffusion\n\nTrains a **small** diffusion model.\n\n```bash\npython train.py --lr 1e-4\n```\n\n| run | loss |\n|---|---|\n| base | 0.081 |\n\n<script>alert(1)<\/script>\n",
+  "train.py": TRAIN_PY,
+  "eval.py": "import torch\n\nprint('eval')\n",
+  "requirements.txt": "torch>=2.3\nnumpy\n",
+  "metrics.csv": "step,loss,lr\n100,0.31,1.2e-4\n200,0.22,1.2e-4\n",
+  "base.yaml": "model:\n  dim: 512\n  layers: 12\n",
+  "large.yaml": "model:\n  dim: 1024\n",
+  "train.log": "[step 41200] loss=0.0821\n",
+  ".env": "WANDB_PROJECT=diffusion\n",
+};
+const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGNk+M/wn4GBgYGJAQoAAAC7AgLp2VkyAAAAAElFTkSuQmCC"), (c) => c.charCodeAt(0));
+window.__fileCalls = [];
+function mockFiles(cmd, a) {
+  window.__fileCalls.push(cmd);
+  const fail = q.get("filesfail");
+  if (fail && a.host === fail) throw "Permission denied (publickey). — the file browser connects without prompts: use a key or ssh-agent";
+  const name = (p) => p.split("/").pop();
+  switch (cmd) {
+    case "files_visible": return null;
+    case "files_home": return a.host === "@local" ? "/home/me" : "/home/dev";
+    case "files_stat": {
+      const p = a.path.replace(/^~/, "/home/dev");
+      return fsTree[p] ? { path: p, dir: true, size: 0, mtime: 0 } : null;
+    }
+    case "files_list": {
+      const p = a.path.replace(/^~/, "/home/dev");
+      const items = fsTree[p];
+      if (!items) throw `${p}: no such file`;
+      const parts = p.split("/").filter(Boolean);
+      const crumbs = [{ label: "/", path: "/" }, ...parts.map((x, i) => ({ label: x, path: "/" + parts.slice(0, i + 1).join("/") }))];
+      return {
+        path: p, parent: p === "/" ? null : p.split("/").slice(0, -1).join("/") || "/", crumbs, truncated: false,
+        entries: items.map((n) => {
+          const dir = n.endsWith("/"); const nm = dir ? n.slice(0, -1) : n;
+          return { name: nm, path: `${p}/${nm}`, dir, size: dir ? 0 : (fsText[nm]?.length ?? 2048), mtime: Math.floor(now / 1000) - 3600, hidden: nm.startsWith("."), symlink: false };
+        }),
+      };
+    }
+    case "files_read": {
+      const nm = name(a.path);
+      if (nm.endsWith(".png")) return { path: a.path, name: nm, size: PNG.length, mtime: Math.floor(now / 1000) - 60, kind: "image", mime: "image/png", text: null, truncated: false };
+      return { path: a.path, name: nm, size: (fsText[nm] ?? "").length, mtime: Math.floor(now / 1000) - 60, kind: "text", mime: null, text: fsText[nm] ?? "", truncated: false };
+    }
+    case "files_raw": return PNG.buffer;
+    case "files_find": return { paths: Object.entries(fsTree).flatMap(([d, items]) => items.filter((n) => !n.endsWith("/")).map((n) => `${d}/${n}`.replace("/home/dev/projects/diffusion/", ""))).filter((p) => !p.startsWith("/")), truncated: false };
+    case "files_search": return { total: 2, reason: null, tool: "rg", files: [{ rel: "train.py", path: "/home/dev/projects/diffusion/train.py", matches: [{ line: 8, text: "    opt = torch.optim.AdamW(model.parameters(), lr=lr)", ranges: [[10, 15]] }, { line: 1, text: "import torch", ranges: [[7, 12]] }] }] };
+    case "git_status": return { root: "/home/dev/projects/diffusion", branch: "main", upstream: "origin/main", ahead: 1, behind: 0, truncated: false, changes: [
+      { rel: "train.py", path: "/home/dev/projects/diffusion/train.py", from: null, status: "M", staged: false, unstaged: true, added: 3, removed: 1 },
+      { rel: "configs/large.yaml", path: "/home/dev/projects/diffusion/configs/large.yaml", from: null, status: "A", staged: true, unstaged: false, added: 2, removed: 0 },
+      { rel: "metrics.csv", path: "/home/dev/projects/diffusion/metrics.csv", from: null, status: "?", staged: false, unstaged: true, added: null, removed: null },
+    ] };
+    case "git_diff": return { status: "modified", old: TRAIN_PY.replace("lr: float = 1.2e-4", "lr: float = 3e-4").replace("        if step % 100 == 0:\n", ""), new: TRAIN_PY, binary: false, tooLarge: false };
+    case "git_log": return [{ hash: "a1b2c3d4e5", short: "a1b2c3d", author: "dev", time: Math.floor(now / 1000) - 7200, subject: "Lower the learning rate", path: "train.py" }];
+    default: return null;
+  }
+}
+if (q.get("files")) setTimeout(() => window.__app.toggleFiles(true), 300);
+if (q.get("open")) setTimeout(() => window.__app.files.openViewer({ host: "gpu-node-01", path: `/home/dev/projects/diffusion/${q.get("open")}`, tab: q.get("tab") || undefined }), 900);
+if (q.get("test") === "files") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const res = { callsBeforeOpen: [...window.__fileCalls] };
+  window.__app.toggleFiles(true);
+  await sleep(400);
+  res.root = window.__app.files.of("gpu-node-01").root;
+  res.rows = [...document.querySelectorAll(".files .row .name")].map((e) => e.textContent);
+  // Open the configs folder, then a file.
+  [...document.querySelectorAll(".files .row")].find((b) => b.textContent.includes("configs"))?.click();
+  await sleep(100);
+  res.afterExpand = [...document.querySelectorAll(".files .row .name")].map((e) => e.textContent);
+  [...document.querySelectorAll(".files .row")].find((b) => b.textContent.includes("train.py"))?.click();
+  await sleep(600);
+  res.viewerLines = document.querySelectorAll(".viewer .code .l").length;
+  res.highlighted = document.querySelectorAll(".viewer .code .hljs-keyword").length > 0;
+  res.gitCalls = window.__fileCalls.filter((c) => c.startsWith("git_")).length;
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  document.querySelector(".viewer")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await sleep(100);
+  res.viewerClosed = !document.querySelector(".viewer");
+  // Fuzzy find
+  window.__app.files.of("gpu-node-01").setQuery("bsyml");
+  await sleep(200);
+  res.hits = window.__app.files.of("gpu-node-01").hits.map((h) => h.path);
+  window.__app.files.of("gpu-node-01").setQuery("");
+  // Lazy git: nothing until asked.
+  window.__app.files.of("gpu-node-01").view = "git";
+  await sleep(100);
+  res.gitIntro = !!document.querySelector(".files .intro");
+  document.querySelector(".files .intro .btn")?.click();
+  await sleep(200);
+  res.gitRows = [...document.querySelectorAll(".files .git .row .name")].map((e) => e.textContent);
+  window.__app.files.of("gpu-node-01").view = "files";
+  await sleep(100);
+  res.marks = [...document.querySelectorAll(".files .row .mark")].map((e) => e.textContent);
+  // Sync to terminal: t1's prompt says ~/projects/diffusion.
+  window.__app.files.of("gpu-node-01").setRoot("/home/dev");
+  await window.__app.syncFilesToTerminal();
+  res.synced = window.__app.files.of("gpu-node-01").root;
+  // cd here at the prompt
+  window.__writes = [];
+  window.__app.cdInTerminal("gpu-node-01", "/home/dev/it's here");
+  res.cd = window.__writes;
+  const out = document.createElement("pre"); out.id = "filestest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
 if (q.get("split")) { // t1 | t2 in one tab (current session format)
   layout.terms = layout.tabs;
   layout.tabs = [{ id: "A", host: "gpu-node-01", focus: "t1",
@@ -37,6 +151,7 @@ if (q.get("split")) { // t1 | t2 in one tab (current session format)
   layout.activeByHost = { "gpu-node-01": "A" };
 }
 mockIPC((cmd, args) => {
+  if (cmd.startsWith("files_") || cmd.startsWith("git_")) return mockFiles(cmd, args);
   switch (cmd) {
     case "platform": return q.get("platform") || "linux";
     case "list_hosts": return hosts;

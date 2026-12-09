@@ -1,3 +1,4 @@
+mod files;
 mod pty;
 mod sshconfig;
 mod tunnels;
@@ -239,6 +240,9 @@ fn spawn_wake_detector(app: AppHandle) {
                 if let Some(t) = app.try_state::<TunnelManager>() {
                     t.on_resume();
                 }
+                if let Some(f) = app.try_state::<files::Files>() {
+                    f.on_resume();
+                }
                 let _ = app.emit("system-resumed", wall.max(mono).as_secs());
             }
             last_wall = SystemTime::now();
@@ -298,12 +302,14 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(PtyManager::default())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let tunnels = TunnelManager::new(app.handle().clone(), dir.join("tunnels.json"));
             tunnels.start_enabled();
             app.manage(tunnels);
+            app.manage(files::Files::new(app.path().app_cache_dir().ok()));
             let _ = setup_tray(app);
             spawn_wake_detector(app.handle().clone());
             Ok(())
@@ -329,6 +335,22 @@ pub fn run() {
             store_read,
             store_write,
             store_remove,
+            files::files_home,
+            files::files_visible,
+            files::files_list,
+            files::files_stat,
+            files::files_exists,
+            files::files_mkdir,
+            files::files_read,
+            files::files_raw,
+            files::files_open_local,
+            files::files_transfer,
+            files::files_cancel,
+            files::files_find,
+            files::files_search,
+            files::git_status,
+            files::git_diff,
+            files::git_log,
         ])
         .build(tauri::generate_context!())
         .expect("error while building sshy");
@@ -347,6 +369,9 @@ pub fn run() {
             }
             if let Some(p) = handle.try_state::<PtyManager>() {
                 p.kill_all();
+            }
+            if let Some(f) = handle.try_state::<files::Files>() {
+                f.shutdown();
             }
         }
         _ => {}

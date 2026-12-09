@@ -24,6 +24,9 @@ import {
   type TreePath,
 } from "./layout";
 import { IconAlert, problemCount } from "./alert";
+import { files as filesApi } from "./api";
+import { errText, FilesState, type SavedFiles } from "./files.svelte";
+import { cdCommand, resolveWorkdir } from "./paths";
 
 export { TUNNELS_TAB };
 export const LOCAL = "@local";
@@ -92,12 +95,33 @@ export interface TerminalContextMenu {
   link: string | null;
 }
 
+export interface MenuItem {
+  id: string;
+  label: string;
+  icon: string;
+  shortcut?: string;
+  disabled?: boolean;
+  /** Draw a separator above this item. */
+  sep?: boolean;
+  run: () => void;
+}
+
+/** Context menu with given items (file browser). */
+export interface ItemsContextMenu {
+  x: number;
+  y: number;
+  title?: string;
+  items: MenuItem[];
+}
+
 interface SavedLayout {
   selected: string;
   /** User's drag-and-drop order of ssh hosts (names). */
   hostOrder?: string[];
   sidebarCollapsed?: boolean;
   sidebarWidth?: number;
+  /** File panel width and per-host folders. */
+  files?: SavedFiles;
   terms: SavedTerm[];
   tabs: SavedTab[];
   activeByHost: Record<string, string>;
@@ -120,6 +144,9 @@ export type Shortcut =
   | "zoomIn"
   | "zoomOut"
   | "zoomReset"
+  | "toggleFiles"
+  | "findFile"
+  | "syncFiles"
   | `tab${number}`;
 
 const isMac = navigator.userAgent.includes("Mac");
@@ -155,6 +182,9 @@ export function matchShortcut(e: KeyboardEvent): Shortcut | null {
   if (k === "KeyF") return "find";
   if (k === "KeyB") return "toggleSidebar";
   if (k === "KeyK") return "quickSwitch";
+  if (k === "KeyO") return "toggleFiles";
+  if (k === "KeyP") return "findFile";
+  if (k === "KeyJ") return "syncFiles";
   if (k === "BracketRight") return "nextTab";
   if (k === "BracketLeft") return "prevTab";
   const m = /^Digit([0-9])$/.exec(k);
@@ -201,7 +231,12 @@ class AppState {
   /** Quick switcher modal (Mod+K). */
   quickSwitchOpen = $state(false);
   /** Glass right-click context menu for a terminal pane (null = closed). */
-  contextMenu = $state<TerminalContextMenu | null>(null);
+  contextMenu = $state<TerminalContextMenu | ItemsContextMenu | null>(null);
+  /** File browser (right panel), viewer and transfers. */
+  files = new FilesState(() => this.persistLayout());
+  /** Short message shown at the bottom (e.g. why syncing failed). */
+  toast = $state<string | null>(null);
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
   ready = $state(false);
   theme = $state<ThemeChoice>(loadTheme());
   /** Terminal font size (px), shared by all tabs. */
@@ -295,6 +330,65 @@ class AppState {
 
   closeContextMenu() {
     this.contextMenu = null;
+  }
+
+  showToast(msg: string) {
+    this.toast = msg;
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => (this.toast = null), 4000);
+  }
+
+  // --------------------------------------------------------- file browser
+
+  /** Working directory of the selected host's focused terminal, if any. */
+  focusedWorkdir(): string | null {
+    const id = this.focused;
+    if (!id) return null;
+    return this.sessions.get(id)?.workdir ?? this.term(id)?.workdir ?? null;
+  }
+
+  /** Show / hide the file panel; showing it is what connects to the host. */
+  toggleFiles(open = !this.files.open) {
+    this.files.open = open;
+    if (open) void this.files.of(this.selected).start(this.focusedWorkdir());
+  }
+
+  /** Point the file panel at the focused terminal's directory. */
+  async syncFilesToTerminal() {
+    const host = this.selected;
+    const f = this.files.of(host);
+    if (!this.files.open) this.toggleFiles(true);
+    const dir = this.focusedWorkdir();
+    if (!dir) {
+      this.showToast("The terminal's directory is not known yet");
+      return;
+    }
+    try {
+      const home = f.home ?? (await filesApi.home(host));
+      f.home = home;
+      const abs = resolveWorkdir(dir, home);
+      const st = abs ? await filesApi.stat(host, abs) : null;
+      if (!st?.dir) {
+        this.showToast(`Cannot find the terminal's directory (${dir})`);
+        return;
+      }
+      f.view = "files";
+      await f.setRoot(st.path);
+    } catch (e) {
+      this.showToast(errText(e));
+    }
+  }
+
+  /** Type `cd <dir>` into the focused terminal of the host (at its prompt). */
+  cdInTerminal(host: string, dir: string) {
+    const id = this.focused;
+    const s = id ? this.sessions.get(id) : undefined;
+    if (!s || this.term(id!)?.host !== host) {
+      this.showToast("No terminal of this host is focused");
+      return;
+    }
+    const pwsh = host === LOCAL && this.platform === "windows";
+    if (!s.runCommand(cdCommand(dir, pwsh))) this.showToast("The terminal is busy (not at a prompt)");
   }
 
   openSearch() {
@@ -392,7 +486,12 @@ class AppState {
   }
 
   newTab(host = this.selected) {
-    const id = this.newTerm(host);
+    this.newTabIn(host);
+  }
+
+  /** New tab whose shell starts in `workdir` (absolute or `~/…`). */
+  newTabIn(host: string, workdir?: string) {
+    const id = this.newTerm(host, workdir);
     const tab: TabInfo = { id: newId(), host, layout: { type: "pane", id }, focus: id };
     this.tabs.push(tab);
     this.activeByHost[host] = tab.id;
@@ -413,7 +512,7 @@ class AppState {
   }
 
   private disposeTerm(id: string) {
-    if (this.contextMenu?.termId === id) this.contextMenu = null;
+    if (this.contextMenu && "termId" in this.contextMenu && this.contextMenu.termId === id) this.contextMenu = null;
     this.sessions.get(id)?.dispose();
     this.sessions.delete(id);
     void api.storeRemove(historyKey(id)).catch(() => {});
@@ -565,7 +664,22 @@ class AppState {
       case "focusDown":
         return this.focusDirection("down");
       case "find":
+        if (this.files.viewer) {
+          this.files.viewerFind++;
+          return;
+        }
         return this.openSearch();
+      case "toggleFiles":
+        return this.toggleFiles();
+      case "findFile": {
+        this.toggleFiles(true);
+        const f = this.files.of(this.selected);
+        f.view = "files";
+        this.files.focusFind++;
+        return;
+      }
+      case "syncFiles":
+        return void this.syncFilesToTerminal();
       case "toggleSidebar":
         return this.toggleSidebar();
       case "quickSwitch":
@@ -745,6 +859,7 @@ class AppState {
       hostOrder: $state.snapshot(this.hostOrder),
       sidebarCollapsed: this.sidebarCollapsed,
       sidebarWidth: this.sidebarWidth,
+      files: this.files.snapshot(),
       terms: this.terms.map(({ id, host, title, workdir }) => ({ id, host, title, workdir })),
       tabs: $state.snapshot(this.tabs),
       activeByHost: $state.snapshot(this.activeByHost),
@@ -769,6 +884,7 @@ class AppState {
     if (typeof layout.sidebarWidth === "number") {
       this.sidebarWidth = clampSidebarWidth(layout.sidebarWidth);
     }
+    this.files.restore(layout.files);
     this.selected = layout.selected || LOCAL;
 
     const saved = restoreSession(layout);

@@ -1,6 +1,6 @@
 [package]
 name = "sshy"
-version = "0.1.10"
+version = "0.2.0"
 description = "A minimal SSH terminal & tunnel manager"
 edition = "2021"
 rust-version = "1.91"
@@ -23,6 +23,8 @@ shlex = "1"
 glob = "0.3"
 dirs = "6"
 tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+regex = "1"
 
 [profile.release]
 codegen-units = 1

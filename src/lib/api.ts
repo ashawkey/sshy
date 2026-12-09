@@ -44,6 +44,140 @@ export type PtyEvent =
   | { type: "cwd"; path: string };
 export type PtyTarget = { kind: "local" } | { kind: "ssh"; host: string };
 
+// ------------------------------------------------------------ file browser
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+  hidden: boolean;
+  symlink: boolean;
+}
+
+export interface Listing {
+  path: string;
+  parent: string | null;
+  crumbs: { label: string; path: string }[];
+  entries: FileEntry[];
+  truncated: boolean;
+}
+
+export interface FileStat {
+  path: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export type PreviewKind = "text" | "image" | "video" | "audio" | "pdf" | "binary";
+
+export interface Preview {
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  kind: PreviewKind;
+  mime: string | null;
+  text: string | null;
+  truncated: boolean;
+}
+
+export type TransferEvent =
+  | { type: "progress"; done: number; total: number; files: number; file: string }
+  | { type: "done" }
+  | { type: "error"; message: string };
+
+export interface SearchOpts {
+  query: string;
+  regex: boolean;
+  caseSensitive: boolean;
+  word: boolean;
+  include: string[];
+  exclude: string[];
+}
+
+export interface SearchMatch {
+  line: number;
+  text: string;
+  ranges: [number, number][];
+}
+
+export interface SearchResult {
+  files: { rel: string; path: string; matches: SearchMatch[] }[];
+  total: number;
+  reason: "limit" | "timeout" | "cancelled" | null;
+  tool: "rg" | "grep";
+}
+
+export interface GitChange {
+  rel: string;
+  path: string;
+  from: string | null;
+  status: "M" | "A" | "D" | "R" | "C" | "U" | "?" | "T";
+  staged: boolean;
+  unstaged: boolean;
+  added: number | null;
+  removed: number | null;
+}
+
+export interface GitStatus {
+  root: string | null;
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  changes: GitChange[];
+  truncated: boolean;
+}
+
+export interface GitDiff {
+  status: "added" | "deleted" | "modified" | "unchanged" | "untracked";
+  old: string;
+  new: string;
+  binary: boolean;
+  tooLarge: boolean;
+}
+
+export interface GitCommit {
+  hash: string;
+  short: string;
+  author: string;
+  time: number;
+  subject: string;
+  path: string | null;
+}
+
+export const files = {
+  home: (host: string) => invoke<string>("files_home", { host }),
+  visible: (host: string | null) => invoke<void>("files_visible", { host }),
+  list: (host: string, path: string) => invoke<Listing>("files_list", { host, path }),
+  stat: (host: string, path: string) => invoke<FileStat | null>("files_stat", { host, path }),
+  exists: (host: string, dir: string, names: string[]) => invoke<string[]>("files_exists", { host, dir, names }),
+  mkdir: (host: string, dir: string, name: string) => invoke<string>("files_mkdir", { host, dir, name }),
+  read: (host: string, path: string) => invoke<Preview>("files_read", { host, path }),
+  raw: (host: string, path: string, max: number) => invoke<ArrayBuffer>("files_raw", { host, path, max }),
+  openLocal: (host: string, path: string) => invoke<void>("files_open_local", { host, path }),
+  /** Copy `sources` on host `from` into folder `destDir` on host `to` (one side is @local). */
+  transfer: (
+    id: string,
+    from: string,
+    to: string,
+    sources: string[],
+    destDir: string,
+    destName: string | null,
+    onEvent: Channel<TransferEvent>,
+  ) => invoke<void>("files_transfer", { id, from, to, sources, destDir, destName, onEvent }),
+  cancel: (id: string) => invoke<void>("files_cancel", { id }),
+  find: (host: string, root: string) => invoke<{ paths: string[]; truncated: boolean }>("files_find", { host, root }),
+  search: (host: string, root: string, opts: SearchOpts) => invoke<SearchResult>("files_search", { host, root, opts }),
+  gitStatus: (host: string, path: string) => invoke<GitStatus>("git_status", { host, path }),
+  gitDiff: (host: string, path: string, commit: string | null = null, repoPath: string | null = null) =>
+    invoke<GitDiff>("git_diff", { host, path, commit, repoPath }),
+  gitLog: (host: string, path: string) => invoke<GitCommit[]>("git_log", { host, path }),
+};
+
 export const api = {
   platform: () => invoke<string>("platform"),
   listHosts: () => invoke<HostEntry[]>("list_hosts"),

@@ -1,0 +1,840 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+  import { app, LOCAL } from "../lib/app.svelte";
+  import { files as api, type GitCommit, type GitDiff, type Preview } from "../lib/api";
+  import { errText } from "../lib/files.svelte";
+  import { csvDelimiter, formatSize, formatTime, isMarkdown, isNotebook, languageFor } from "../lib/filetype";
+  import { parseCsv } from "../lib/csv";
+  import { baseName, joinPath, parentPath, tildePath } from "../lib/paths";
+  import { copyText, download, openWithSystem, reveal } from "../lib/fileActions";
+  import { clearMatches, findRanges, paintMatches, scrollToRange } from "../lib/find";
+  import Icon from "./Icon.svelte";
+  import CodeView from "./CodeView.svelte";
+  import DiffView from "./DiffView.svelte";
+
+  type Hl = typeof import("../lib/highlight");
+
+  const v = $derived(app.files.viewer!);
+  const host = $derived(v.host);
+  const path = $derived(v.path);
+  const name = $derived(baseName(path));
+  const hf = $derived(app.files.of(host));
+  const local = $derived(host === LOCAL);
+
+  /** Media above these sizes are not loaded into the webview. */
+  const MAX_IMAGE = 32 * 1024 * 1024;
+  const MAX_MEDIA = 160 * 1024 * 1024;
+  const MAX_NOTEBOOK = 32 * 1024 * 1024;
+
+  let hl = $state<Hl | null>(null);
+  let preview = $state<Preview | null>(null);
+  let error = $state<string | null>(null);
+  let loading = $state(true);
+  let blobUrl = $state<string | null>(null);
+  let mediaError = $state<string | null>(null);
+  /** Full text of a notebook too big for the text preview. */
+  let fullText = $state<string | null>(null);
+
+  type Tab = "file" | "source" | "changes" | "history";
+  let tab = $state<Tab>("file");
+  let wrap = $state(localStorage.getItem("sshy.viewer.wrap") === "1");
+  let split = $state(localStorage.getItem("sshy.viewer.split") === "1");
+
+  let diff = $state<GitDiff | null>(null);
+  let diffError = $state<string | null>(null);
+  let diffLoading = $state(false);
+  let log = $state<GitCommit[] | null>(null);
+  let logError = $state<string | null>(null);
+  let commit = $state<GitCommit | null>(null);
+  let commitDiff = $state<GitDiff | null>(null);
+  let commitError = $state<string | null>(null);
+
+  let rootEl: HTMLDivElement | undefined = $state();
+  let bodyEl: HTMLDivElement | undefined = $state();
+  let mdEl: HTMLDivElement | undefined = $state();
+
+  const markdown = $derived(isMarkdown(name));
+  const notebook = $derived(isNotebook(name));
+  const delim = $derived(csvDelimiter(name));
+  const rendered = $derived(markdown || notebook || delim !== null);
+  const text = $derived(fullText ?? preview?.text ?? "");
+  const lang = $derived(languageFor(name));
+  const lines = $derived(hl && preview?.kind === "text" && (tab === "source" || !rendered) ? hl.splitHighlightedLines(hl.highlight(text, lang)) : []);
+  const table = $derived(delim && preview?.kind === "text" ? parseCsv(text, delim, 2000) : null);
+
+  const renderedHtml = $derived.by(() => {
+    if (!hl || preview?.kind !== "text" || tab !== "file") return "";
+    const allow = (src: string) => /^(data:image\/|https?:)/i.test(src) ? false : !/^[a-z]+:/i.test(src);
+    try {
+      if (markdown) return hl.renderMarkdown(text, allow);
+      if (notebook) return hl.renderNotebook(text, allow);
+    } catch (e) {
+      return `<p class="render-error">Cannot render: ${hl.escapeHtml(errText(e))}</p>`;
+    }
+    return "";
+  });
+
+  async function load() {
+    const p = path;
+    loading = true;
+    error = null;
+    preview = null;
+    fullText = null;
+    mediaError = null;
+    diff = null;
+    diffError = null;
+    log = null;
+    logError = null;
+    commit = null;
+    commitDiff = null;
+    revokeBlob();
+    try {
+      const [pr, mod] = await Promise.all([api.read(host, p), hl ? Promise.resolve(hl) : import("../lib/highlight")]);
+      if (p !== path) return;
+      hl = mod;
+      preview = pr;
+      if (pr.kind === "text" && pr.truncated && isNotebook(pr.name) && pr.size <= MAX_NOTEBOOK) {
+        const buf = await api.raw(host, p, MAX_NOTEBOOK);
+        if (p === path) fullText = new TextDecoder().decode(buf);
+      }
+      if (pr.kind !== "text" && pr.kind !== "binary") void loadMedia(pr);
+    } catch (e) {
+      if (p === path) error = errText(e);
+    } finally {
+      if (p === path) loading = false;
+    }
+    if (tab === "changes") void loadDiff();
+    if (tab === "history") void loadLog();
+  }
+
+  function revokeBlob() {
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    blobUrl = null;
+  }
+
+  async function loadMedia(pr: Preview) {
+    const max = pr.kind === "image" ? MAX_IMAGE : MAX_MEDIA;
+    if (pr.size > max) {
+      mediaError = `${formatSize(pr.size)} is too large to preview here`;
+      return;
+    }
+    try {
+      const buf = await api.raw(host, pr.path, max);
+      if (pr.path !== path) return;
+      blobUrl = URL.createObjectURL(new Blob([buf], { type: pr.mime ?? "application/octet-stream" }));
+    } catch (e) {
+      mediaError = errText(e);
+    }
+  }
+
+  async function loadDiff() {
+    if (diff || diffLoading) return;
+    const p = path;
+    diffLoading = true;
+    diffError = null;
+    try {
+      const d = await api.gitDiff(host, p);
+      if (p === path) diff = d;
+    } catch (e) {
+      if (p === path) diffError = errText(e);
+    } finally {
+      diffLoading = false;
+    }
+  }
+
+  async function loadLog() {
+    if (log) return;
+    const p = path;
+    logError = null;
+    try {
+      const l = await api.gitLog(host, p);
+      if (p === path) log = l;
+    } catch (e) {
+      if (p === path) logError = errText(e);
+    }
+  }
+
+  async function showCommit(c: GitCommit) {
+    commit = c;
+    commitDiff = null;
+    commitError = null;
+    if (!c.path) {
+      commitError = "The file was outside this folder in that commit";
+      return;
+    }
+    try {
+      const d = await api.gitDiff(host, path, c.hash, c.path);
+      if (commit === c) commitDiff = d;
+    } catch (e) {
+      if (commit === c) commitError = errText(e);
+    }
+  }
+
+  function setTab(t: Tab) {
+    tab = t;
+    closeFind();
+    if (t === "changes") void loadDiff();
+    if (t === "history") void loadLog();
+  }
+
+  // (Re)load when the viewed file changes.
+  let loadedFor = "";
+  $effect(() => {
+    const key = `${host}\0${path}`;
+    if (key === loadedFor) return;
+    loadedFor = key;
+    tab = v.tab ?? "file";
+    void load();
+  });
+  $effect(() => {
+    if (v.tab && v.tab !== tab) setTab(v.tab);
+  });
+
+  // Markdown images: load local files next to the document as blobs.
+  const mdBlobs: string[] = [];
+  $effect(() => {
+    void renderedHtml;
+    const el = mdEl;
+    if (!el) return;
+    const dir = parentPath(path);
+    void tick().then(() => {
+      for (const img of el.querySelectorAll<HTMLImageElement>("img[data-src]")) {
+        const src = img.dataset.src!;
+        const abs = src.startsWith("/") ? src : dir ? joinPath(dir, src.replace(/^\.\//, "")) : src;
+        void api
+          .raw(host, decodeURI(abs), MAX_IMAGE)
+          .then((buf) => {
+            const ext = src.split(".").pop()?.toLowerCase();
+            const url = URL.createObjectURL(new Blob([buf], { type: ext === "svg" ? "image/svg+xml" : "" }));
+            mdBlobs.push(url);
+            img.src = url;
+          })
+          .catch(() => img.replaceWith(Object.assign(document.createElement("span"), { className: "md-alt", textContent: img.alt || src })));
+      }
+    });
+  });
+
+  function onRenderedClick(e: MouseEvent) {
+    const a = (e.target as HTMLElement).closest("a");
+    if (!a) return;
+    e.preventDefault();
+    if (a.dataset.external !== undefined) {
+      const href = a.getAttribute("href") ?? "";
+      if (href.startsWith("#")) {
+        const target = mdEl?.querySelector(`[id="${CSS.escape(decodeURIComponent(href.slice(1)))}"]`);
+        target?.scrollIntoView({ block: "start" });
+      } else void openUrl(href).catch(() => {});
+    } else if (a.dataset.rel) {
+      const dir = parentPath(path);
+      if (dir) app.files.openViewer({ host, path: joinPath(dir, decodeURI(a.dataset.rel).replace(/^\.\//, "")) });
+    }
+  }
+
+  // ---------------------------------------------------------------- find
+
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let findInput: HTMLInputElement | undefined = $state();
+  let ranges: Range[] = [];
+  let current = $state(0);
+  let count = $state(0);
+  let gotoLine = $state<number | null>(null);
+  const LINE_RE = /^:(\d+)$/;
+
+  function openFind() {
+    findOpen = true;
+    void tick().then(() => {
+      findInput?.focus();
+      findInput?.select();
+    });
+  }
+  function closeFind() {
+    if (!findOpen) return;
+    findOpen = false;
+    clearMatches();
+    ranges = [];
+    count = 0;
+    rootEl?.focus();
+  }
+  function runFind() {
+    const q = findQuery;
+    const m = LINE_RE.exec(q.trim());
+    if (m) {
+      clearMatches();
+      count = 0;
+      return;
+    }
+    ranges = bodyEl ? findRanges(bodyEl, q) : [];
+    count = ranges.length;
+    current = 0;
+    paintMatches(ranges, current);
+    if (ranges[0]) scrollToRange(ranges[0]);
+  }
+  function step(d: number) {
+    const m = LINE_RE.exec(findQuery.trim());
+    if (m) {
+      gotoLine = Number(m[1]);
+      if (tab !== "file" && tab !== "source") tab = "file";
+      return;
+    }
+    if (!ranges.length) return;
+    current = (current + d + ranges.length) % ranges.length;
+    paintMatches(ranges, current);
+    scrollToRange(ranges[current]);
+  }
+  function onFindKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      step(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind();
+    }
+  }
+  // Mod+F while the viewer is open.
+  let seenFind = app.files.viewerFind;
+  $effect(() => {
+    if (app.files.viewerFind !== seenFind) {
+      seenFind = app.files.viewerFind;
+      openFind();
+    }
+  });
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      e.preventDefault();
+      app.files.closeViewer();
+    }
+  }
+
+  function toggleWrap() {
+    wrap = !wrap;
+    localStorage.setItem("sshy.viewer.wrap", wrap ? "1" : "0");
+  }
+  function toggleSplit() {
+    split = !split;
+    localStorage.setItem("sshy.viewer.split", split ? "1" : "0");
+  }
+
+  onMount(() => {
+    rootEl?.focus();
+    return () => {
+      revokeBlob();
+      for (const u of mdBlobs) URL.revokeObjectURL(u);
+      clearMatches();
+    };
+  });
+
+  const line = $derived(gotoLine ?? v.line ?? null);
+  const findLabel = $derived(
+    LINE_RE.test(findQuery.trim()) ? "Enter to go" : findQuery ? (count ? `${current + 1}/${count}${count >= 5000 ? "+" : ""}` : "0") : "",
+  );
+  const crumbs = $derived(tildePath(parentPath(path) ?? "", hf.home));
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div class="viewer" bind:this={rootEl} tabindex="-1" role="dialog" aria-label={name} onkeydown={onKey}>
+  <div class="top">
+    <div class="title">
+      <span class="name" title={path}>{name}</span>
+      <span class="where" title={path}>{host === LOCAL ? "" : `${host}:`}{crumbs}</span>
+    </div>
+    <div class="tabs" role="tablist">
+      <button class="tab" class:active={tab === "file"} onclick={() => setTab("file")}>{rendered ? "Preview" : "File"}</button>
+      {#if rendered && preview?.kind === "text"}
+        <button class="tab" class:active={tab === "source"} onclick={() => setTab("source")}>Source</button>
+      {/if}
+      <button class="tab" class:active={tab === "changes"} onclick={() => setTab("changes")} title="Changes against HEAD (runs git)">Changes</button>
+      <button class="tab" class:active={tab === "history"} onclick={() => setTab("history")} title="Commits touching this file (runs git)">History</button>
+    </div>
+    <div class="acts">
+      {#if (tab === "file" && !rendered) || tab === "source"}
+        <button class="icon-btn sm" class:active={wrap} title="Wrap lines" aria-label="Wrap lines" onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
+      {/if}
+      {#if tab === "changes" || (tab === "history" && commit)}
+        <button class="icon-btn sm" class:active={split} title="Side by side" aria-label="Side by side" onclick={toggleSplit}><Icon name="columns" size={14} /></button>
+      {/if}
+      <button class="icon-btn sm" title="Find ({app.platform === 'macos' ? '⌘F' : 'Ctrl+Shift+F'}; :N goes to line N)" aria-label="Find" onclick={openFind}><Icon name="search" size={14} /></button>
+      <button class="icon-btn sm" title="Copy path" aria-label="Copy path" onclick={() => copyText(path)}><Icon name="copy" size={14} /></button>
+      <button class="icon-btn sm" title="Open with default app" aria-label="Open with default app" onclick={() => void openWithSystem(host, path)}><Icon name="external" size={14} /></button>
+      {#if local}
+        <button class="icon-btn sm" title="Show in file manager" aria-label="Show in file manager" onclick={() => void reveal(path)}><Icon name="folder" size={14} /></button>
+      {:else}
+        <button class="icon-btn sm" title="Download" aria-label="Download" onclick={() => void download(host, [path], false)}><Icon name="download" size={14} /></button>
+      {/if}
+      <button class="icon-btn sm" title="Close (Esc)" aria-label="Close" onclick={() => app.files.closeViewer()}><Icon name="close" size={14} /></button>
+    </div>
+  </div>
+
+  {#if findOpen}
+    <div class="findbar">
+      <Icon name="search" size={13} />
+      <input bind:this={findInput} bind:value={findQuery} oninput={runFind} onkeydown={onFindKey} placeholder="Find, or :line" spellcheck="false" />
+      <span class="cnt">{findLabel}</span>
+      <button class="icon-btn sm" aria-label="Previous" onclick={() => step(-1)}><Icon name="arrowUp" size={13} /></button>
+      <button class="icon-btn sm" aria-label="Next" onclick={() => step(1)}><Icon name="arrowDown" size={13} /></button>
+      <button class="icon-btn sm" aria-label="Close find" onclick={closeFind}><Icon name="close" size={13} /></button>
+    </div>
+  {/if}
+
+  <div class="body" bind:this={bodyEl}>
+    {#if tab === "file" || tab === "source"}
+      {#if loading}
+        <div class="msg">Loading…</div>
+      {:else if error}
+        <div class="msg error">{error}</div>
+      {:else if preview}
+        {#if preview.kind === "text"}
+          {#if preview.truncated && !fullText}
+            <div class="banner no-find">Showing the first 512 KB of {formatSize(preview.size)}. <button class="link" onclick={() => void openWithSystem(host, path)}>Open with default app</button></div>
+          {/if}
+          {#if tab === "file" && (markdown || notebook)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="rendered" class:nb={notebook} bind:this={mdEl} onclick={onRenderedClick}>{@html renderedHtml}</div>
+          {:else if tab === "file" && table}
+            <div class="table-wrap">
+              <table><tbody>
+                {#each table.rows as row, i (i)}
+                  <tr class:head={i === 0}>
+                    <td class="rn no-find">{i === 0 ? "" : i}</td>
+                    {#each row as cell, j (j)}<td>{cell}</td>{/each}
+                  </tr>
+                {/each}
+              </tbody></table>
+              {#if table.truncated}<div class="msg no-find">Showing the first 2000 rows — see Source for the rest</div>{/if}
+            </div>
+          {:else if !text}
+            <div class="msg">Empty file</div>
+          {:else}
+            <CodeView {lines} {wrap} {line} />
+          {/if}
+        {:else if preview.kind === "binary"}
+          <div class="msg">
+            Binary file ({formatSize(preview.size)}) — no preview.
+            <div class="btns"><button class="btn" onclick={() => void openWithSystem(host, path)}>Open with default app</button></div>
+          </div>
+        {:else if mediaError}
+          <div class="msg">
+            {mediaError}
+            <div class="btns"><button class="btn" onclick={() => void openWithSystem(host, path)}>Open with default app</button></div>
+          </div>
+        {:else if !blobUrl}
+          <div class="msg">Loading {formatSize(preview.size)}…</div>
+        {:else if preview.kind === "image"}
+          <div class="media checker"><img src={blobUrl} alt={name} /></div>
+        {:else if preview.kind === "video"}
+          <div class="media">
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video src={blobUrl} controls preload="metadata" onerror={() => (mediaError = "This format cannot be played here")}></video>
+          </div>
+        {:else if preview.kind === "audio"}
+          <div class="media"><audio src={blobUrl} controls preload="metadata" onerror={() => (mediaError = "This format cannot be played here")}></audio></div>
+        {:else if preview.kind === "pdf"}
+          <iframe class="pdf" src={blobUrl} title={name}></iframe>
+        {/if}
+      {/if}
+    {:else if tab === "changes"}
+      {#if diffLoading}
+        <div class="msg">Running git…</div>
+      {:else if diffError}
+        <div class="msg error">{diffError}</div>
+      {:else if diff && hl}
+        {#if diff.binary}
+          <div class="msg">Binary file changed</div>
+        {:else if diff.tooLarge}
+          <div class="msg">Too large to compare (over 512 KB)</div>
+        {:else if diff.status === "unchanged"}
+          <div class="msg">No changes against HEAD</div>
+        {:else}
+          {#if diff.status === "untracked"}<div class="banner no-find">Untracked file — not in HEAD</div>{/if}
+          {#if diff.status === "deleted"}<div class="banner no-find">Deleted in the working tree</div>{/if}
+          <DiffView old={diff.old} new={diff.new} {lang} {hl} {split} />
+        {/if}
+      {/if}
+    {:else if tab === "history"}
+      {#if logError}
+        <div class="msg error">{logError}</div>
+      {:else if !log}
+        <div class="msg">Running git log…</div>
+      {:else if !log.length}
+        <div class="msg">No commits touch this file</div>
+      {:else}
+        <div class="history">
+          <div class="commits no-find">
+            {#each log as c (c.hash)}
+              <button class="commit" class:active={commit?.hash === c.hash} disabled={!c.path} onclick={() => void showCommit(c)} title={`${c.hash}\n${c.author}`}>
+                <span class="subj">{c.subject}</span>
+                <span class="cmeta"><code>{c.short}</code> {c.author} · {formatTime(c.time)}</span>
+              </button>
+            {/each}
+            {#if log.length >= 100}<div class="msg">Showing the latest 100 commits</div>{/if}
+          </div>
+          <div class="cdiff">
+            {#if !commit}
+              <div class="msg">Select a commit to see what it changed</div>
+            {:else if commitError}
+              <div class="msg error">{commitError}</div>
+            {:else if !commitDiff || !hl}
+              <div class="msg">Loading…</div>
+            {:else if commitDiff.binary}
+              <div class="msg">Binary file changed</div>
+            {:else if commitDiff.tooLarge}
+              <div class="msg">Too large to compare (over 512 KB)</div>
+            {:else}
+              <DiffView old={commitDiff.old} new={commitDiff.new} {lang} {hl} {split} />
+            {/if}
+          </div>
+        </div>
+      {/if}
+    {/if}
+  </div>
+  {#if preview && (tab === "file" || tab === "source")}
+    <div class="foot no-find">
+      <span>{formatSize(preview.size)}</span>
+      {#if preview.mtime}<span title={new Date(preview.mtime * 1000).toLocaleString()}>modified {formatTime(preview.mtime)}</span>{/if}
+      {#if preview.kind === "text" && lang}<span>{lang}</span>{/if}
+      {#if preview.kind === "text"}<span>{text.split("\n").length} lines</span>{/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .viewer {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    display: flex;
+    flex-direction: column;
+    background: var(--term-bg);
+    outline: none;
+    color: var(--text);
+  }
+  .top {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 8px 8px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .title {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.25;
+  }
+  .name {
+    font-weight: 620;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .where {
+    color: var(--text-3);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+  }
+  .tabs {
+    flex: none;
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--hover);
+  }
+  .tab {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 7px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 550;
+  }
+  .tab.active {
+    background: var(--glass-strong);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+  .acts {
+    flex: none;
+    display: flex;
+    gap: 1px;
+  }
+  .findbar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 8px 5px 14px;
+    border-bottom: 1px solid var(--line);
+    color: var(--text-3);
+  }
+  .findbar input {
+    flex: 0 1 280px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 12.5px;
+  }
+  .cnt {
+    min-width: 64px;
+    font-size: 11.5px;
+  }
+  .body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    position: relative;
+  }
+  .msg {
+    padding: 28px 20px;
+    color: var(--text-3);
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .msg.error {
+    color: var(--red);
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .btns {
+    margin-top: 12px;
+  }
+  .banner {
+    position: sticky;
+    left: 0;
+    padding: 6px 14px;
+    background: color-mix(in srgb, var(--orange) 12%, transparent);
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .link {
+    color: var(--accent);
+    font-size: 12px;
+  }
+  .media {
+    min-height: 100%;
+    display: grid;
+    place-items: center;
+    padding: 16px;
+  }
+  .media img,
+  .media video {
+    max-width: 100%;
+    max-height: calc(100vh - 180px);
+    object-fit: contain;
+  }
+  .media audio {
+    width: min(520px, 90%);
+  }
+  .checker img {
+    background: repeating-conic-gradient(var(--hover) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+  }
+  .pdf {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+    background: #fff;
+  }
+  .rendered {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 18px 28px 40px;
+    font-size: 14px;
+    line-height: 1.65;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+    overflow-wrap: anywhere;
+  }
+  .rendered.nb {
+    max-width: 1000px;
+  }
+  .rendered :global(h1),
+  .rendered :global(h2) {
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--line);
+  }
+  .rendered :global(h1) {
+    font-size: 1.8em;
+  }
+  .rendered :global(h2) {
+    font-size: 1.4em;
+  }
+  .rendered :global(a) {
+    cursor: pointer;
+  }
+  .rendered :global(code) {
+    padding: 0.1em 0.35em;
+    border-radius: 5px;
+    background: var(--code-bg);
+    font-size: 0.88em;
+  }
+  .rendered :global(pre) {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    overflow: auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .rendered :global(pre code) {
+    padding: 0;
+    background: none;
+    font-size: inherit;
+  }
+  .rendered :global(blockquote) {
+    margin: 0;
+    padding: 0 1em;
+    color: var(--text-2);
+    border-left: 3px solid var(--line);
+  }
+  .rendered :global(table) {
+    border-collapse: collapse;
+  }
+  .rendered :global(th),
+  .rendered :global(td) {
+    padding: 4px 10px;
+    border: 1px solid var(--line);
+  }
+  .rendered :global(img) {
+    max-width: 100%;
+  }
+  .rendered :global(.md-alt) {
+    color: var(--text-3);
+    font-style: italic;
+  }
+  .rendered :global(.nb-cell) {
+    display: flex;
+    gap: 8px;
+    margin: 10px 0 4px;
+  }
+  .rendered :global(.nb-prompt) {
+    flex: none;
+    width: 44px;
+    padding-top: 12px;
+    color: var(--text-3);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    text-align: right;
+  }
+  .rendered :global(.nb-code) {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+  }
+  .rendered :global(.nb-out) {
+    margin: 2px 0 8px 52px;
+  }
+  .rendered :global(.nb-text) {
+    margin: 0;
+    padding: 4px 0;
+    border: 0;
+    background: none;
+    white-space: pre-wrap;
+  }
+  .rendered :global(.nb-err) {
+    color: var(--red);
+  }
+  .rendered :global(.nb-md) {
+    margin-left: 52px;
+  }
+  .rendered :global(.nb-img) {
+    background: #fff;
+  }
+  .table-wrap {
+    padding: 8px 0 24px;
+    min-width: max-content;
+  }
+  table {
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  td {
+    padding: 3px 10px;
+    border: 1px solid var(--line);
+    white-space: pre;
+    max-width: 480px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  tr.head td {
+    position: sticky;
+    top: 0;
+    background: var(--term-bg);
+    font-weight: 650;
+  }
+  td.rn {
+    color: var(--text-3);
+    text-align: right;
+    border-left: 0;
+  }
+  .history {
+    display: grid;
+    grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+    height: 100%;
+  }
+  .commits {
+    overflow: auto;
+    border-right: 1px solid var(--line);
+    padding: 6px;
+  }
+  .commit {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 8px;
+    text-align: left;
+    gap: 1px;
+  }
+  .commit:hover:not(:disabled) {
+    background: var(--hover);
+  }
+  .commit.active {
+    background: var(--accent-soft);
+  }
+  .commit:disabled {
+    opacity: 0.45;
+  }
+  .subj {
+    font-size: 12.5px;
+    font-weight: 550;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cmeta {
+    color: var(--text-3);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cdiff {
+    overflow: auto;
+  }
+  .foot {
+    flex: none;
+    display: flex;
+    gap: 14px;
+    padding: 4px 14px;
+    border-top: 1px solid var(--line);
+    color: var(--text-3);
+    font-size: 11px;
+  }
+</style>
