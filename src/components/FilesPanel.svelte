@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { app, LOCAL } from "../lib/app.svelte";
   import { files as filesApi, type FileEntry } from "../lib/api";
   import { errText, sortEntries, type FilesView, type HostFiles, type SortKey } from "../lib/files.svelte";
   import { fileIcon, formatSize, formatTime } from "../lib/filetype";
   import { markRuns } from "../lib/fuzzy";
-  import { baseName, isWindowsPath, joinPath, parentPath, tildePath } from "../lib/paths";
+  import { baseName, isWindowsPath, joinPath, parentPath, pathCrumbs, tildePath } from "../lib/paths";
   import { entryMenu, openFile, upload } from "../lib/fileActions";
   import Icon from "./Icon.svelte";
   import FilesSearch from "./FilesSearch.svelte";
@@ -18,10 +18,11 @@
   const mac = $derived(app.platform === "macos");
   const mod = $derived(mac ? "⌘" : "Ctrl+Shift+");
 
-  // The file panel is open on this host: connect (once).
+  // The file panel is open on this host: connect (once per host; retries on host switch after an error).
   $effect(() => {
     if (!app.files.open) return;
-    void f.start(app.focusedWorkdir());
+    const hf = f;
+    void hf.start(untrack(() => app.focusedWorkdir()));
   });
 
   type Row =
@@ -63,9 +64,10 @@
   const entryRows = $derived(rows.filter((r): r is Extract<Row, { kind: "entry" }> => r.kind === "entry"));
   const order = $derived(entryRows.map((r) => r.entry.path));
   const rootListing = $derived(f.root ? f.listings[f.root]?.listing ?? null : null);
-  // Under home the trail starts at "~".
+  const rootParent = $derived(rootListing?.parent ?? (f.root ? parentPath(f.root) : null));
+  // Under home the trail starts at "~". Fall back to path-derived crumbs while loading or on error so navigation stays available.
   const crumbs = $derived.by(() => {
-    const all = rootListing?.crumbs ?? [];
+    const all = rootListing?.crumbs ?? (f.root ? pathCrumbs(f.root) : []);
     const h = all.findIndex((c) => c.path === f.home);
     return h > 0 ? all.slice(h) : all;
   });
@@ -104,10 +106,14 @@
     });
   });
 
-  // Reset inline path editor when switching hosts.
+  // Reset transient UI state when switching hosts.
   $effect(() => {
     void host;
     editingPath = false;
+    pathBusy = false;
+    dropDir = null;
+    mkdirName = "";
+    if (listEl) listEl.scrollTop = 0;
   });
 
   function startPathEdit() {
@@ -132,15 +138,18 @@
       editingPath = false;
       return;
     }
+    const targetHost = host;
+    const targetF = f;
     const target =
       raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\") || raw.startsWith("/") || isWindowsPath(raw)
         ? raw
-        : f.root
-          ? joinPath(f.root, raw)
+        : targetF.root
+          ? joinPath(targetF.root, raw)
           : raw;
     pathBusy = true;
     try {
-      const st = await filesApi.stat(host, target);
+      const st = await filesApi.stat(targetHost, target);
+      if (targetHost !== host) return;
       if (!st) {
         app.showToast(`Path not found: ${raw}`);
         inputEl?.focus();
@@ -149,16 +158,17 @@
       }
       editingPath = false;
       if (st.dir) {
-        await f.setRoot(st.path);
+        await targetF.setRoot(st.path);
       } else {
-        openFile(host, st.path);
-        void app.revealInFiles(host, st.path);
+        openFile(targetHost, st.path);
+        void app.revealInFiles(targetHost, st.path);
       }
     } catch (e) {
+      if (targetHost !== host) return;
       app.showToast(errText(e));
       inputEl?.focus();
     } finally {
-      pathBusy = false;
+      if (targetHost === host) pathBusy = false;
     }
   }
 
@@ -201,7 +211,7 @@
   }
 
   function focusRow(i: number) {
-    const btns = listEl?.querySelectorAll<HTMLButtonElement>(".row");
+    const btns = listEl?.querySelectorAll<HTMLButtonElement>("button.row");
     if (!btns?.length) return;
     btns[Math.max(0, Math.min(btns.length - 1, i))]?.focus();
   }
@@ -344,7 +354,7 @@
       <button class="icon-btn sm" title="Go to the terminal's directory ({mod}J)" aria-label="Go to the terminal's directory" onclick={() => void app.syncFilesToTerminal()}>
         <Icon name="target" size={14} />
       </button>
-      <button class="icon-btn sm" title="Refresh" aria-label="Refresh" onclick={() => void f.refresh()}>
+      <button class="icon-btn sm" title="Refresh" aria-label="Refresh" onclick={() => void f.refresh(app.focusedWorkdir())}>
         <Icon name="refresh" size={14} />
       </button>
       <button class="icon-btn sm" title="Close ({mod}O)" aria-label="Close file panel" onclick={() => app.toggleFiles(false)}>
@@ -358,7 +368,7 @@
       <p>{f.error}</p>
       <button class="btn" onclick={() => f.retry(app.focusedWorkdir())}>Retry</button>
     </div>
-  {:else if f.starting && !rootListing}
+  {:else if (f.starting || !f.root) && !rootListing}
     <div class="state">Connecting to {host === LOCAL ? "this computer" : host}…</div>
   {:else if f.view === "search"}
     {#key host}<FilesSearch {f} {host} />{/key}
@@ -366,7 +376,7 @@
     <FilesGit {f} {host} />
   {:else}
     <div class="crumbs" title={f.root ?? ""}>
-      <button class="icon-btn sm" title="Parent folder" aria-label="Parent folder" disabled={!rootListing?.parent} onclick={() => rootListing?.parent && void f.setRoot(rootListing.parent)}>
+      <button class="icon-btn sm" title="Parent folder" aria-label="Parent folder" disabled={!rootParent} onclick={() => rootParent && void f.setRoot(rootParent)}>
         <Icon name="up" size={13} />
       </button>
       {#if editingPath}

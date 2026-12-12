@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { app, LOCAL } from "../lib/app.svelte";
   import type { HostFiles } from "../lib/files.svelte";
   import { rangeRuns } from "../lib/fuzzy";
@@ -20,8 +21,23 @@
 
   function schedule() {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => void f.runSearch(), 350);
+    timer = setTimeout(() => {
+      timer = null;
+      void f.runSearch();
+    }, 350);
   }
+
+  function runNow() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    void f.runSearch();
+  }
+
+  onDestroy(() => {
+    if (timer) clearTimeout(timer);
+  });
 
   function setOpt(k: "regex" | "caseSensitive" | "word") {
     f.search[k] = !f.search[k];
@@ -56,7 +72,7 @@
       spellcheck="false"
       bind:value={f.search.query}
       oninput={schedule}
-      onkeydown={(e) => e.key === "Enter" && void f.runSearch()}
+      onkeydown={(e) => e.key === "Enter" && runNow()}
     />
     <button class="opt" class:on={f.search.caseSensitive} title="Match case" onclick={() => setOpt("caseSensitive")}>Aa</button>
     <button class="opt" class:on={f.search.word} title="Whole word" onclick={() => setOpt("word")}><u>ab</u></button>

@@ -184,7 +184,7 @@ pub fn files_visible(files: tauri::State<'_, Files>, host: Option<String>) {
 #[tauri::command]
 pub async fn files_list(files: tauri::State<'_, Files>, host: String, path: String) -> R<Listing> {
     blocking(&files, &host, move |fs| {
-        let path = fs.expand(&path)?;
+        let path = fs.normalize(&fs.expand(&path)?);
         let (raw, truncated) = fs.list(&path, MAX_DIR_ENTRIES)?;
         let entries = raw
             .into_iter()

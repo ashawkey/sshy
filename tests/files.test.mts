@@ -2,7 +2,7 @@ import { fuzzyFilter, fuzzyMatch, markRuns, rangeRuns } from "../src/lib/fuzzy.t
 import { diffRows, foldRows, diffStats, splitRows } from "../src/lib/diff.ts";
 import { parseCsv } from "../src/lib/csv.ts";
 import { languageFor, fileIcon, formatSize, csvDelimiter } from "../src/lib/filetype.ts";
-import { resolveWorkdir, joinPath, relativeTo, baseName, parentPath, tildePath, cdCommand } from "../src/lib/paths.ts";
+import { resolveWorkdir, joinPath, relativeTo, baseName, parentPath, pathCrumbs, tildePath, cdCommand } from "../src/lib/paths.ts";
 
 let fail = 0;
 const t = (n: string, g: unknown, w: unknown) => {
@@ -58,6 +58,17 @@ t("relative", [relativeTo("/a", "/a/b/c"), relativeTo("/a", "/a"), relativeTo("/
 t("base", [baseName("/a/b.txt"), baseName("/"), baseName("C:\\x\\y")], ["b.txt", "/", "y"]);
 t("parent", [parentPath("/a/b"), parentPath("/a"), parentPath("/"), parentPath("C:\\x"), parentPath("C:\\")], ["/a", "/", null, "C:\\", null]);
 t("tilde", [tildePath("/home/me/x", "/home/me"), tildePath("/etc", "/home/me")], ["~/x", "/etc"]);
+t("crumbs posix", pathCrumbs("/home/me/proj"), [
+  { label: "/", path: "/" },
+  { label: "home", path: "/home" },
+  { label: "me", path: "/home/me" },
+  { label: "proj", path: "/home/me/proj" },
+]);
+t("crumbs win", pathCrumbs("C:\\Users\\me"), [
+  { label: "C:\\", path: "C:\\" },
+  { label: "Users", path: "C:\\Users" },
+  { label: "me", path: "C:\\Users\\me" },
+]);
 t("cd", cdCommand("/it's", false), "cd -- '/it'\\''s'");
 t("cd pwsh", cdCommand("C:\\it's", true), "Set-Location -LiteralPath 'C:\\it''s'");
 

@@ -378,6 +378,7 @@ class AppState {
     const f = this.files.of(host);
     this.fileStatCaches.get(host)?.resetError();
     await f.start(dir);
+    if (f.error) return;
     f.view = "files";
     f.query = "";
     f.hits = [];
@@ -406,8 +407,10 @@ class AppState {
   async syncFilesToTerminal() {
     const host = this.selected;
     const f = this.files.of(host);
-    if (!this.files.open) this.toggleFiles(true);
     const dir = this.focusedWorkdir();
+    if (!this.files.open) this.toggleFiles(true);
+    await f.start(dir);
+    if (f.error) return;
     if (!dir) {
       this.showToast("The terminal's directory is not known yet");
       return;
@@ -821,6 +824,9 @@ class AppState {
   private retryAllHosts() {
     for (const c of this.fileStatCaches.values()) c.clear();
     for (const host of Object.keys(this.hostConn)) this.reconnectHost(host);
+    if (this.files.open && this.files.hosts[this.selected]?.error) {
+      void this.files.hosts[this.selected].retry(this.focusedWorkdir());
+    }
   }
 
   /** A connection to `host` has stayed up: the host is fine again. */
@@ -833,6 +839,9 @@ class AppState {
     // Terminals that were still waiting can follow now.
     for (const t of this.terms) {
       if (t.host === host && t.state === "reconnecting") void this.sessions.get(t.id)?.connect();
+    }
+    if (this.files.open && this.selected === host && this.files.hosts[host]?.error) {
+      void this.files.hosts[host].retry(this.focusedWorkdir());
     }
   }
 

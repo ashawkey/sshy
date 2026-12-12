@@ -39,7 +39,14 @@ const fsTree = {
   "/home/dev/projects/diffusion/configs": ["base.yaml", "large.yaml"],
   "/home/dev/projects/diffusion/logs": ["train.log"],
   "/home/dev/projects/diffusion/data": [],
+  "/home/me": ["notes.md", "Downloads/"],
+  "/home/me/Downloads": [],
+  "/home/node2": ["datasets/", "run.sh"],
+  "/home/node2/datasets": ["mnist.bin"],
+  "/home/ops": ["deploy.yml"],
 };
+const hostHomes = { "@local": "/home/me", "gpu-node-02": "/home/node2", bastion: "/home/ops" };
+const homeOf = (h) => hostHomes[h] || "/home/dev";
 const fsText = {
   "README.md": "# Diffusion\n\nTrains a **small** diffusion model.\n\n```bash\npython train.py --lr 1e-4\n```\n\n| run | loss |\n|---|---|\n| base | 0.081 |\n\n<script>alert(1)<\/script>\n",
   "train.py": TRAIN_PY,
@@ -53,13 +60,13 @@ const fsText = {
 };
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGNk+M/wn4GBgYGJAQoAAAC7AgLp2VkyAAAAAElFTkSuQmCC"), (c) => c.charCodeAt(0));
 window.__fileCalls = [];
+let failHost = q.get("filesfail");
 function mockFiles(cmd, a) {
   window.__fileCalls.push(cmd);
-  const fail = q.get("filesfail");
-  if (fail && a.host === fail) throw "Permission denied (publickey). — the file browser connects without prompts: use a key or ssh-agent";
+  if (failHost && a.host === failHost) throw "Permission denied (publickey). — the file browser connects without prompts: use a key or ssh-agent";
   const name = (p) => p.split("/").pop();
   const statOne = (raw) => {
-    const home = a.host === "@local" ? "/home/me" : "/home/dev";
+    const home = homeOf(a.host);
     const expanded = raw === "~" ? home : raw.startsWith("~/") ? `${home}/${raw.slice(2)}` : raw;
     const parts = [];
     for (const seg of expanded.split("/")) {
@@ -78,11 +85,12 @@ function mockFiles(cmd, a) {
   };
   switch (cmd) {
     case "files_visible": return null;
-    case "files_home": return a.host === "@local" ? "/home/me" : "/home/dev";
+    case "files_home": return homeOf(a.host);
     case "files_stat": return statOne(a.path);
     case "files_stat_many": return (a.paths || []).map(statOne);
     case "files_list": {
-      const p = a.path.replace(/^~/, "/home/dev");
+      const home = homeOf(a.host);
+      const p = a.path === "~" ? home : a.path.startsWith("~/") ? `${home}/${a.path.slice(2)}` : a.path;
       const items = fsTree[p];
       if (!items) throw `${p}: no such file`;
       const parts = p.split("/").filter(Boolean);
@@ -94,6 +102,12 @@ function mockFiles(cmd, a) {
           return { name: nm, path: `${p}/${nm}`, dir, size: dir ? 0 : (fsText[nm]?.length ?? 2048), mtime: Math.floor(now / 1000) - 3600, hidden: nm.startsWith("."), symlink: false };
         }),
       };
+    }
+    case "files_mkdir": {
+      const p = `${a.dir}/${a.name}`;
+      if (fsTree[a.dir] && !fsTree[a.dir].includes(`${a.name}/`)) fsTree[a.dir].push(`${a.name}/`);
+      fsTree[p] = [];
+      return p;
     }
     case "files_read": {
       const nm = name(a.path);
@@ -202,6 +216,83 @@ if (q.get("test") === "files") setTimeout(async () => {
   res.afterGoToPath = window.__app.files.of("gpu-node-01").root;
   const out = document.createElement("pre"); out.id = "filestest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
 }, 1500);
+if (q.get("test") === "files-switch") {
+  window.__errors = [];
+  window.addEventListener("error", (e) => window.__errors.push(String(e.error || e.message)));
+  window.addEventListener("unhandledrejection", (e) => window.__errors.push(String(e.reason)));
+  setTimeout(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const rows = () => [...document.querySelectorAll(".files .row .name")].map((e) => e.textContent);
+    const res = {};
+    // 1. Open file panel on gpu-node-01
+    window.__app.toggleFiles(true);
+    await sleep(300);
+    res.host1Root = window.__app.files.of("gpu-node-01").root;
+    res.host1Rows = rows();
+    // 2. Switch to a brand new SSH host (gpu-node-02) while panel is open
+    window.__app.selectHost("gpu-node-02");
+    await sleep(300);
+    res.host2Selected = window.__app.selected;
+    res.host2Root = window.__app.files.of("gpu-node-02").root;
+    res.host2Rows = rows();
+    // 3. Switch to another host (bastion) while panel is open
+    window.__app.selectHost("bastion");
+    await sleep(300);
+    res.host3Root = window.__app.files.of("bastion").root;
+    res.host3Rows = rows();
+    // 4. Switch to @local while panel is open
+    window.__app.selectHost("@local");
+    await sleep(300);
+    res.localRoot = window.__app.files.of("@local").root;
+    res.localRows = rows();
+    // 5. Switch back to gpu-node-02 (already loaded)
+    window.__app.selectHost("gpu-node-02");
+    await sleep(150);
+    res.backToHost2Rows = rows();
+    // 6. Close panel, open FileViewer on an unseen host (lab-login)
+    window.__app.toggleFiles(false);
+    await sleep(100);
+    window.__app.files.openViewer({ host: "lab-login", path: "/home/dev/projects/diffusion/train.py" });
+    await sleep(300);
+    res.viewerOnFreshHost = !!document.querySelector(".viewer .code");
+    window.__app.files.closeViewer();
+    await sleep(100);
+    // 7. Switch to failing host, check error, recover & auto-retry on switch back
+    window.__app.toggleFiles(true);
+    await sleep(150);
+    window.__app.selectHost("raspberry");
+    await sleep(300);
+    res.failStateError = document.querySelector(".files .state.error p")?.textContent ?? null;
+    res.failHasRetry = !!document.querySelector(".files .state.error .btn");
+    // 8. Mkdir in collapsed folder on gpu-node-02
+    window.__app.selectHost("gpu-node-02");
+    await sleep(200);
+    window.__app.files.startMkdir("gpu-node-02", "/home/node2/datasets");
+    await sleep(100);
+    res.mkdirInputShown = !!document.querySelector(".files .mk-input");
+    await window.__app.files.finishMkdir("newsub");
+    await sleep(150);
+    res.afterMkdirRows = rows();
+    // 9. Recover raspberry and switch back: should auto-connect without clicking Retry
+    failHost = null;
+    window.__app.selectHost("raspberry");
+    await sleep(300);
+    res.recoveredRoot = window.__app.files.of("raspberry").root;
+    res.recoveredRows = rows();
+    // 10. Navigating to an unreadable folder keeps parent button & crumbs active
+    await window.__app.files.of("gpu-node-02").setRoot("/home/node2/no-such-dir");
+    window.__app.selectHost("gpu-node-02");
+    await sleep(150);
+    const upBtn = document.querySelector('.files button[aria-label="Parent folder"]');
+    res.errDirUpDisabled = upBtn?.disabled ?? true;
+    res.errDirCrumbs = [...document.querySelectorAll(".files .crumb")].map((b) => b.textContent);
+    upBtn?.click();
+    await sleep(150);
+    res.afterEscapeRoot = window.__app.files.of("gpu-node-02").root;
+    res.errors = window.__errors;
+    const out = document.createElement("pre"); out.id = "filesswitch"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+  }, 1500);
+}
 if (q.get("split")) { // t1 | t2 in one tab (current session format)
   layout.terms = layout.tabs;
   layout.tabs = [{ id: "A", host: "gpu-node-01", focus: "t1",

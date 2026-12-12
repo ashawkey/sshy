@@ -63,6 +63,20 @@ export function tildePath(p: string, home: string | null): string {
   return rel ? `~${sepOf(home)}${rel}` : "~";
 }
 
+/** Fallback breadcrumb trail computed purely from a path (e.g. while loading or on error). */
+export function pathCrumbs(p: string): { label: string; path: string }[] {
+  const out: { label: string; path: string }[] = [];
+  let cur: string | null = p;
+  while (cur) {
+    const parent = parentPath(cur);
+    const label = parent === null ? cur : baseName(cur);
+    out.push({ label, path: cur });
+    cur = parent;
+  }
+  out.reverse();
+  return out;
+}
+
 /** Shell command that changes into `dir` (POSIX shells, or PowerShell). */
 export function cdCommand(dir: string, powershell: boolean): string {
   if (powershell) return `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'`;

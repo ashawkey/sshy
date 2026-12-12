@@ -76,8 +76,14 @@
     return "";
   });
 
+  let disposed = false;
+  let loadSeq = 0;
+  let diffSeq = 0;
+  let logSeq = 0;
+
   async function load(opts: { keepPreview?: boolean; tail?: boolean } = {}) {
     const p = path;
+    const seq = ++loadSeq;
     const wantTail = opts.tail ?? tailMode;
     tailMode = wantTail;
     loading = true;
@@ -88,15 +94,18 @@
       mediaError = null;
       revokeBlob();
     }
+    diffSeq++;
+    logSeq++;
     diff = null;
     diffError = null;
+    diffLoading = false;
     log = null;
     logError = null;
     commit = null;
     commitDiff = null;
     try {
       const [pr, mod] = await Promise.all([api.read(host, p, wantTail), hl ? Promise.resolve(hl) : import("../lib/highlight")]);
-      if (p !== path) return;
+      if (disposed || seq !== loadSeq || p !== path) return;
       hl = mod;
       if (opts.keepPreview) {
         fullText = null;
@@ -106,19 +115,20 @@
       preview = pr;
       if (pr.kind === "text" && pr.truncated && !pr.tail && isNotebook(pr.name) && pr.size <= MAX_NOTEBOOK) {
         const buf = await api.raw(host, p, MAX_NOTEBOOK);
-        if (p === path) fullText = new TextDecoder().decode(buf);
+        if (!disposed && seq === loadSeq && p === path) fullText = new TextDecoder().decode(buf);
       }
-      if (pr.kind !== "text" && pr.kind !== "binary") void loadMedia(pr);
+      if (pr.kind !== "text" && pr.kind !== "binary") void loadMedia(pr, seq);
       if (pr.tail) {
         void tick().then(() => {
-          if (bodyEl && p === path) bodyEl.scrollTop = bodyEl.scrollHeight;
+          if (bodyEl && seq === loadSeq && p === path) bodyEl.scrollTop = bodyEl.scrollHeight;
         });
       }
     } catch (e) {
-      if (p === path) error = errText(e);
+      if (!disposed && seq === loadSeq && p === path) error = errText(e);
     } finally {
-      if (p === path) loading = false;
+      if (!disposed && seq === loadSeq && p === path) loading = false;
     }
+    if (disposed || seq !== loadSeq) return;
     if (tab === "changes") void loadDiff();
     if (tab === "history") void loadLog();
   }
@@ -137,7 +147,7 @@
     blobUrl = null;
   }
 
-  async function loadMedia(pr: Preview) {
+  async function loadMedia(pr: Preview, seq: number) {
     const max = pr.kind === "image" ? MAX_IMAGE : MAX_MEDIA;
     if (pr.size > max) {
       mediaError = `${formatSize(pr.size)} is too large to preview here`;
@@ -145,37 +155,40 @@
     }
     try {
       const buf = await api.raw(host, pr.path, max);
-      if (pr.path !== path) return;
+      if (disposed || seq !== loadSeq || pr.path !== path) return;
+      revokeBlob();
       blobUrl = URL.createObjectURL(new Blob([buf], { type: pr.mime ?? "application/octet-stream" }));
     } catch (e) {
-      mediaError = errText(e);
+      if (!disposed && seq === loadSeq && pr.path === path) mediaError = errText(e);
     }
   }
 
   async function loadDiff() {
     if (diff || diffLoading) return;
     const p = path;
+    const seq = ++diffSeq;
     diffLoading = true;
     diffError = null;
     try {
       const d = await api.gitDiff(host, p);
-      if (p === path) diff = d;
+      if (!disposed && seq === diffSeq && p === path) diff = d;
     } catch (e) {
-      if (p === path) diffError = errText(e);
+      if (!disposed && seq === diffSeq && p === path) diffError = errText(e);
     } finally {
-      diffLoading = false;
+      if (!disposed && seq === diffSeq) diffLoading = false;
     }
   }
 
   async function loadLog() {
     if (log) return;
     const p = path;
+    const seq = ++logSeq;
     logError = null;
     try {
       const l = await api.gitLog(host, p);
-      if (p === path) log = l;
+      if (!disposed && seq === logSeq && p === path) log = l;
     } catch (e) {
-      if (p === path) logError = errText(e);
+      if (!disposed && seq === logSeq && p === path) logError = errText(e);
     }
   }
 
@@ -218,27 +231,34 @@
   });
 
   // Markdown images: load local files next to the document as blobs.
-  const mdBlobs: string[] = [];
   $effect(() => {
     void renderedHtml;
     const el = mdEl;
     if (!el) return;
     const dir = parentPath(path);
+    const localBlobs: string[] = [];
+    let cancelled = false;
     void tick().then(() => {
+      if (cancelled) return;
       for (const img of el.querySelectorAll<HTMLImageElement>("img[data-src]")) {
         const src = img.dataset.src!;
         const abs = src.startsWith("/") ? src : dir ? joinPath(dir, src.replace(/^\.\//, "")) : src;
         void api
           .raw(host, decodeURI(abs), MAX_IMAGE)
           .then((buf) => {
+            if (cancelled) return;
             const ext = src.split(".").pop()?.toLowerCase();
             const url = URL.createObjectURL(new Blob([buf], { type: ext === "svg" ? "image/svg+xml" : "" }));
-            mdBlobs.push(url);
+            localBlobs.push(url);
             img.src = url;
           })
-          .catch(() => img.replaceWith(Object.assign(document.createElement("span"), { className: "md-alt", textContent: img.alt || src })));
+          .catch(() => !cancelled && img.replaceWith(Object.assign(document.createElement("span"), { className: "md-alt", textContent: img.alt || src })));
       }
     });
+    return () => {
+      cancelled = true;
+      for (const u of localBlobs) URL.revokeObjectURL(u);
+    };
   });
 
   function onRenderedClick(e: MouseEvent) {
@@ -347,8 +367,8 @@
   onMount(() => {
     rootEl?.focus();
     return () => {
+      disposed = true;
       revokeBlob();
-      for (const u of mdBlobs) URL.revokeObjectURL(u);
       clearMatches();
     };
   });

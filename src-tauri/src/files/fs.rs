@@ -585,6 +585,9 @@ impl Fs {
                 let links: Vec<String> =
                     entries.iter().filter(|(_, a)| a.is_link()).map(|(n, _)| posix_join(dir, n)).collect();
                 let mut targets = s.stat_many(&links).into_iter();
+                if !links.is_empty() && !s.alive() {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sftp session closed"));
+                }
                 let list = entries
                     .into_iter()
                     .map(|(name, a)| {

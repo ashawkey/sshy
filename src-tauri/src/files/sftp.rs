@@ -298,10 +298,13 @@ impl Sftp {
         Ok(rx)
     }
 
-    fn wait(rx: mpsc::Receiver<Reply>) -> io::Result<Reply> {
+    fn wait(&self, rx: mpsc::Receiver<Reply>) -> io::Result<Reply> {
         match rx.recv_timeout(REPLY_TIMEOUT) {
             Ok(r) => Ok(r),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Mark the session dead so the next request closes and reconnects cleanly.
+                self.alive.store(false, Ordering::SeqCst);
+                self.pending.lock().unwrap().clear();
                 Err(io::Error::new(io::ErrorKind::TimedOut, "sftp request timed out"))
             }
             Err(_) => Err(closed()),
@@ -309,7 +312,7 @@ impl Sftp {
     }
 
     fn call(&self, kind: u8, body: &[u8]) -> io::Result<Reply> {
-        Self::wait(self.send(kind, body)?)
+        self.wait(self.send(kind, body)?)
     }
 
     fn path_req(kind: u8, path: &str) -> (u8, Vec<u8>) {
@@ -378,7 +381,7 @@ impl Sftp {
             })
             .collect();
         rxs.into_iter()
-            .map(|rx| Self::expect_attrs(Self::wait(rx?)?))
+            .map(|rx| Self::expect_attrs(self.wait(rx?)?))
             .collect()
     }
 
@@ -527,7 +530,7 @@ impl SftpReader {
             self.eof = true;
             return Ok(());
         };
-        let r = Sftp::wait(rx)?;
+        let r = self.s.wait(rx)?;
         match r.kind {
             FXP_DATA => {
                 let data = Rd::new(&r.body).bytes()?.to_vec();
@@ -605,7 +608,7 @@ impl SftpWriter {
         self.pending.push_back(rx);
         while self.pending.len() >= DEPTH {
             let rx = self.pending.pop_front().unwrap();
-            Sftp::expect_ok(Sftp::wait(rx)?)?;
+            Sftp::expect_ok(self.s.wait(rx)?)?;
         }
         Ok(())
     }
@@ -633,7 +636,7 @@ impl Write for SftpWriter {
             self.send_chunk(n)?;
         }
         while let Some(rx) = self.pending.pop_front() {
-            Sftp::expect_ok(Sftp::wait(rx)?)?;
+            Sftp::expect_ok(self.s.wait(rx)?)?;
         }
         Ok(())
     }
