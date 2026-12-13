@@ -260,10 +260,16 @@ export class HostFiles {
     if (this.query.trim()) void this.runFind();
   }
 
-  /** Reload the folder containing `path` (after an upload). */
-  async reloadFolder(dir: string) {
+  /** Reload the folder containing uploaded items, optionally expanding it when under `root`. */
+  async reloadFolder(dir: string, expand = false) {
     this.invalidateIndex();
-    if (this.listings[dir]) await this.loadDir(dir);
+    if (expand && dir !== this.root && this.isUnderRoot(dir) && !this.openDirs.has(dir)) {
+      const next = new Set(this.openDirs);
+      next.add(dir);
+      this.openDirs = next;
+      this.onChange();
+    }
+    if (expand || this.listings[dir]) await this.loadDir(dir);
   }
 
   // ------------------------------------------------------------ fuzzy find
@@ -449,9 +455,12 @@ export class FilesState {
   viewerFind = $state(0);
   /** Target path to scroll into view in the file tree (set by Reveal in Files). */
   revealTarget = $state<{ host: string; path: string; seq: number } | null>(null);
+  /** Briefly highlights newly uploaded items / destination folder in the file tree. */
+  recentUpload = $state<{ host: string; dir: string; paths: Set<string>; seq: number } | null>(null);
   /** Folder getting a new subfolder (inline name prompt). */
   mkdir = $state<{ host: string; dir: string } | null>(null);
   private saved: Record<string, SavedHostFiles> = {};
+  private recentUploadTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private persist: () => void) {}
 
@@ -524,11 +533,20 @@ export class FilesState {
 
   // ------------------------------------------------------------- transfers
 
+  markUploaded(host: string, dir: string, destPaths: string[]) {
+    const nextSeq = (this.recentUpload?.seq ?? 0) + 1;
+    this.recentUpload = { host, dir, paths: new Set(destPaths), seq: nextSeq };
+    if (this.recentUploadTimer) clearTimeout(this.recentUploadTimer);
+    this.recentUploadTimer = setTimeout(() => {
+      if (this.recentUpload?.seq === nextSeq) this.recentUpload = null;
+    }, 2600);
+  }
+
   /**
    * Copy `sources` from `from` into folder `destDir` on `to` (one side is
    * this computer). `destName` renames a single source.
    */
-  transfer(host: string, kind: "up" | "down", from: string, to: string, sources: string[], destDir: string, destName: string | null, onDone?: () => void) {
+  transfer(host: string, kind: "up" | "down", from: string, to: string, sources: string[], destDir: string, destName: string | null, onDone?: (ok: boolean) => void) {
     const id = `tr-${Date.now().toString(36)}-${seq++}`;
     const label = sources.length === 1 ? (destName ?? baseName(sources[0])) : `${sources.length} items`;
     const t: Transfer = { id, host, dir: kind, label, target: destDir, done: 0, total: 0, files: 0, file: "", state: "running" };
@@ -545,13 +563,13 @@ export class FilesState {
         x.file = ev.file;
       } else if (ev.type === "done") {
         x.state = "done";
-        onDone?.();
+        onDone?.(true);
         // Finished transfers clear themselves after a while.
         setTimeout(() => this.dismiss(id), 6000);
       } else {
         x.state = ev.message === "cancelled" ? "cancelled" : "error";
         x.error = ev.message;
-        onDone?.();
+        onDone?.(false);
       }
     };
     api.transfer(id, from, to, sources, destDir, destName, ch).catch((e) => {

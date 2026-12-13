@@ -5,7 +5,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { app, LOCAL, type MenuItem } from "./app.svelte";
 import { files as api, type FileEntry } from "./api";
 import { errText } from "./files.svelte";
-import { baseName, parentPath } from "./paths";
+import { baseName, joinPath, parentPath, tildePath } from "./paths";
 
 const isMac = navigator.userAgent.includes("Mac");
 
@@ -45,16 +45,17 @@ export async function download(host: string, paths: string[], dirs: boolean) {
     if (typeof dir !== "string") return;
     const names = paths.map((p) => baseName(p));
     const existing = await api.exists(LOCAL, dir, names);
-    if (existing.length && !(await confirmReplace(existing))) return;
+    if (existing.length && !(await confirmReplace(existing, baseName(dir)))) return;
     app.files.transfer(host, "down", host, LOCAL, paths, dir, null);
   } catch (e) {
     app.showToast(errText(e));
   }
 }
 
-async function confirmReplace(existing: string[]): Promise<boolean> {
+async function confirmReplace(existing: string[], dirName?: string): Promise<boolean> {
   const list = existing.slice(0, 5).join(", ") + (existing.length > 5 ? ` and ${existing.length - 5} more` : "");
-  return ask(`${list} already exist${existing.length === 1 ? "s" : ""}. Replace?`, { title: "Replace", kind: "warning" });
+  const where = dirName ? ` in ${dirName}` : "";
+  return ask(`${list} already exist${existing.length === 1 ? "s" : ""}${where}. Replace?`, { title: "Replace", kind: "warning" });
 }
 
 /** Upload local files / folders (`localPaths`, or picked) into `dir` on `host`. */
@@ -68,9 +69,17 @@ export async function upload(host: string, dir: string, localPaths?: string[], f
     }
     if (!paths.length) return;
     const existing = await api.exists(host, dir, paths.map((p) => baseName(p)));
-    if (existing.length && !(await confirmReplace(existing))) return;
+    if (existing.length && !(await confirmReplace(existing, baseName(dir)))) return;
     const f = app.files.of(host);
-    app.files.transfer(host, "up", LOCAL, host, paths, dir, null, () => void f.reloadFolder(dir));
+    const destPaths = paths.map((p) => joinPath(dir, baseName(p)));
+    const what = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    const verb = host === LOCAL ? "Copied" : "Uploaded";
+    app.files.transfer(host, "up", LOCAL, host, paths, dir, null, (ok) => {
+      void f.reloadFolder(dir, ok).then(() => {
+        if (ok) app.files.markUploaded(host, dir, destPaths);
+      });
+      if (ok) app.showToast(`${verb} ${what} → ${tildePath(dir, f.home)}`);
+    });
   } catch (e) {
     app.showToast(errText(e));
   }

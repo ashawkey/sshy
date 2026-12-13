@@ -2,7 +2,7 @@ import { fuzzyFilter, fuzzyMatch, markRuns, rangeRuns } from "../src/lib/fuzzy.t
 import { diffRows, foldRows, diffStats, splitRows } from "../src/lib/diff.ts";
 import { parseCsv } from "../src/lib/csv.ts";
 import { languageFor, fileIcon, formatSize, csvDelimiter } from "../src/lib/filetype.ts";
-import { resolveWorkdir, joinPath, relativeTo, baseName, parentPath, pathCrumbs, tildePath, cdCommand } from "../src/lib/paths.ts";
+import { resolveWorkdir, joinPath, relativeTo, baseName, parentPath, pathCrumbs, tildePath, cdCommand, dragClientPoint, dropFolderLabel, splitDisplayPath } from "../src/lib/paths.ts";
 
 let fail = 0;
 const t = (n: string, g: unknown, w: unknown) => {
@@ -71,6 +71,19 @@ t("crumbs win", pathCrumbs("C:\\Users\\me"), [
 ]);
 t("cd", cdCommand("/it's", false), "cd -- '/it'\\''s'");
 t("cd pwsh", cdCommand("C:\\it's", true), "Set-Location -LiteralPath 'C:\\it''s'");
+t("drag pt macos", dragClientPoint(1050, 300, "macos", 2), { x: 1050, y: 300 });
+t("drag pt linux", dragClientPoint(1050, 300, "linux", 2), { x: 1050, y: 300 });
+t("drag pt win", dragClientPoint(2100, 600, "windows", 2), { x: 1050, y: 300 });
+t("drag pt win bad dpr", dragClientPoint(500, 200, "windows", 0), { x: 500, y: 200 });
+t("drop label root", dropFolderLabel("/home/me/proj", "/home/me/proj", "/home/me"), "proj");
+t("drop label home", dropFolderLabel("/home/me", "/home/me", "/home/me"), "~");
+t("drop label sub", dropFolderLabel("/home/me/proj/src/ui", "/home/me/proj", "/home/me"), "src/ui");
+t("drop label crumb", dropFolderLabel("/home/me/other", "/home/me/proj", "/home/me"), "~/other");
+t("split path nested", splitDisplayPath("~/projects/diffusion/src"), { prefix: "~/projects/diffusion", leaf: "/src" });
+t("split path top", splitDisplayPath("/tmp"), { prefix: "", leaf: "/tmp" });
+t("split path home", splitDisplayPath("~"), { prefix: "", leaf: "~" });
+t("split path win", splitDisplayPath("C:\\Users\\me\\docs"), { prefix: "C:\\Users\\me", leaf: "\\docs" });
+t("split path win root", splitDisplayPath("C:\\"), { prefix: "", leaf: "C:\\" });
 
 console.log(fail ? `${fail} failed` : "all passed");
 if (fail) process.exit(1);

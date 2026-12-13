@@ -7,7 +7,18 @@
   import { normalizePath } from "../lib/filelinks";
   import { fileIcon, formatSize, formatTime } from "../lib/filetype";
   import { markRuns } from "../lib/fuzzy";
-  import { baseName, isWindowsPath, joinPath, parentPath, pathCrumbs, resolveWorkdir, tildePath } from "../lib/paths";
+  import {
+    baseName,
+    dragClientPoint,
+    dropFolderLabel,
+    isWindowsPath,
+    joinPath,
+    parentPath,
+    pathCrumbs,
+    resolveWorkdir,
+    splitDisplayPath,
+    tildePath,
+  } from "../lib/paths";
   import { entryMenu, openFile, upload } from "../lib/fileActions";
   import Icon from "./Icon.svelte";
   import FilesSearch from "./FilesSearch.svelte";
@@ -42,7 +53,7 @@
 
   type Row =
     | { kind: "entry"; entry: FileEntry; depth: number }
-    | { kind: "note"; depth: number; text: string; error?: boolean; key: string }
+    | { kind: "note"; depth: number; dir: string; text: string; error?: boolean; key: string }
     | { kind: "mkdir"; depth: number; dir: string };
 
   const rows = $derived.by<Row[]>(() => {
@@ -57,20 +68,20 @@
       const st = f.listings[dir];
       if (!st) return;
       if (st.error) {
-        out.push({ kind: "note", depth, text: st.error, error: true, key: `err:${dir}` });
+        out.push({ kind: "note", depth, dir, text: st.error, error: true, key: `err:${dir}` });
         return;
       }
       if (!st.listing) {
-        if (st.loading) out.push({ kind: "note", depth, text: "Loading…", key: `ld:${dir}` });
+        if (st.loading) out.push({ kind: "note", depth, dir, text: "Loading…", key: `ld:${dir}` });
         return;
       }
       const entries = sortEntries(st.listing.entries, sort).filter((e) => hidden || !e.hidden);
-      if (!entries.length && depth > 0) out.push({ kind: "note", depth, text: "Empty folder", key: `em:${dir}` });
+      if (!entries.length && depth > 0) out.push({ kind: "note", depth, dir, text: "Empty folder", key: `em:${dir}` });
       for (const e of entries) {
         out.push({ kind: "entry", entry: e, depth });
         if (e.dir && f.openDirs.has(e.path)) walk(e.path, depth + 1);
       }
-      if (st.listing.truncated) out.push({ kind: "note", depth, text: "Showing the first 2000 entries", key: `tr:${dir}` });
+      if (st.listing.truncated) out.push({ kind: "note", depth, dir, text: "Showing the first 2000 entries", key: `tr:${dir}` });
     };
     walk(root, 0);
     return out;
@@ -96,9 +107,24 @@
   let listEl: HTMLDivElement | undefined = $state();
   let findEl: HTMLInputElement | undefined = $state();
   let dropDir = $state<string | null>(null);
+  let dragPaths = $state<string[]>([]);
   let editingPath = $state(false);
   let pathDraft = $state("");
   let pathBusy = $state(false);
+
+  const recentUpload = $derived(app.files.recentUpload?.host === host ? app.files.recentUpload : null);
+  const dropInfo = $derived.by(() => {
+    if (!dropDir) return null;
+    const action = host === LOCAL ? "Copy" : "Upload";
+    const items = dragPaths.length === 1 ? baseName(dragPaths[0]) : dragPaths.length > 1 ? `${dragPaths.length} items` : "";
+    const label = dropFolderLabel(dropDir, f.root, f.home);
+    return {
+      action,
+      items,
+      parts: splitDisplayPath(label),
+      full: tildePath(dropDir, f.home),
+    };
+  });
 
   // Mod+P focuses the find box.
   $effect(() => {
@@ -121,12 +147,25 @@
     });
   });
 
+  // Scroll the first newly uploaded item into view.
+  let seenUpload = 0;
+  $effect(() => {
+    const ru = recentUpload;
+    if (!ru || ru.seq === seenUpload) return;
+    seenUpload = ru.seq;
+    const first = [...ru.paths][0] ?? ru.dir;
+    void tick().then(() => {
+      const el = listEl?.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(first)}"]`);
+      el?.scrollIntoView({ block: "nearest" });
+    });
+  });
+
   // Reset transient UI state when switching hosts.
   $effect(() => {
     void host;
     editingPath = false;
     pathBusy = false;
-    dropDir = null;
+    clearDragState();
     mkdirName = "";
     if (listEl) listEl.scrollTop = 0;
   });
@@ -316,33 +355,84 @@
     };
   }
 
-  // Files dragged in from the OS: upload into the folder row (or root) under the pointer.
-  function dropTarget(x: number, y: number, hf: HostFiles): string | null {
-    const ratio = window.devicePixelRatio || 1;
-    const el = document.elementFromPoint(x / ratio, y / ratio) as HTMLElement | null;
-    const zone = el?.closest<HTMLElement>("[data-drop-dir]");
-    if (!zone || !hf.root) return null;
-    return zone.dataset.dropDir || hf.root;
+  // Files dragged in from the OS: upload into the folder row, containing subfolder, breadcrumb, or root.
+  const SPRING_EXPAND_MS = 650;
+  let expandTimer: ReturnType<typeof setTimeout> | null = null;
+  let expandDir: string | null = null;
+
+  function cancelSpringExpand() {
+    if (expandTimer) clearTimeout(expandTimer);
+    expandTimer = null;
+    expandDir = null;
   }
+
+  function clearDragState() {
+    dropDir = null;
+    dragPaths = [];
+    cancelSpringExpand();
+  }
+
+  function scheduleSpringExpand(folderRow: string | null, hf: HostFiles) {
+    if (!folderRow || hf.openDirs.has(folderRow)) {
+      cancelSpringExpand();
+      return;
+    }
+    if (expandDir === folderRow) return;
+    cancelSpringExpand();
+    expandDir = folderRow;
+    expandTimer = setTimeout(() => {
+      expandTimer = null;
+      const target = expandDir;
+      expandDir = null;
+      if (target && dropDir === target && !hf.openDirs.has(target)) hf.toggleDir(target, true);
+    }, SPRING_EXPAND_MS);
+  }
+
+  function hitDropTarget(x: number, y: number, hf: HostFiles): { dir: string | null; folderRow: string | null } {
+    if (!hf.root) return { dir: null, folderRow: null };
+    const pt = dragClientPoint(x, y, app.platform, window.devicePixelRatio || 1);
+    const el = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
+    const zone = el?.closest<HTMLElement>("[data-drop-dir]");
+    if (!zone) return { dir: null, folderRow: null };
+    const dir = zone.dataset.dropDir || hf.root;
+    const folderRow = el?.closest<HTMLElement>("[data-drop-folder]")?.dataset.dropFolder ?? null;
+    return { dir, folderRow };
+  }
+
   onMount(() => {
     let un: (() => void) | undefined;
     let disposed = false;
     void getCurrentWebview()
       .onDragDropEvent((ev) => {
         const p = ev.payload;
-        if (!app.files.open || f.view !== "files" || !f.root) return;
-        if (p.type === "over" || p.type === "enter") dropDir = dropTarget(p.position.x, p.position.y, f);
-        else if (p.type === "leave") dropDir = null;
-        else if (p.type === "drop") {
-          const dir = dropTarget(p.position.x, p.position.y, f);
-          dropDir = null;
-          if (dir && p.paths.length) void upload(host, dir, p.paths);
+        if (p.type === "leave") {
+          clearDragState();
+          return;
+        }
+        if (!app.files.open || f.view !== "files" || !f.root) {
+          clearDragState();
+          return;
+        }
+        if (p.type === "enter") {
+          dragPaths = p.paths;
+          const hit = hitDropTarget(p.position.x, p.position.y, f);
+          dropDir = hit.dir;
+          scheduleSpringExpand(hit.folderRow, f);
+        } else if (p.type === "over") {
+          const hit = hitDropTarget(p.position.x, p.position.y, f);
+          dropDir = hit.dir;
+          scheduleSpringExpand(hit.folderRow, f);
+        } else if (p.type === "drop") {
+          const hit = hitDropTarget(p.position.x, p.position.y, f);
+          clearDragState();
+          if (hit.dir && p.paths.length) void upload(host, hit.dir, p.paths);
         }
       })
       .then((u) => (disposed ? u() : (un = u)))
       .catch(() => {});
     return () => {
       disposed = true;
+      clearDragState();
       un?.();
     };
   });
@@ -452,103 +542,141 @@
       {/if}
     </div>
 
-    {#if f.query.trim()}
-      <div class="list" bind:this={listEl}>
-        {#if f.indexError}
-          <div class="note error">{f.indexError}</div>
-        {:else if f.indexing && !f.hits.length}
-          <div class="note">Indexing files…</div>
-        {:else if !f.hits.length}
-          <div class="note">No matching files</div>
-        {/if}
-        {#each f.hits as h, i (h.path)}
-          {@const name = baseName(h.path)}
-          {@const nameAt = h.path.length - name.length}
-          <button class="row hit" onclick={() => openHit(h.path)} onkeydown={(e) => onHitKey(e, i)} title={h.path}>
-            <Icon name={fileIcon(name, false)} size={14} />
-            <span class="name">
-              {#each markRuns(name, h.positions.filter((p) => p >= nameAt).map((p) => p - nameAt)) as r, j (j)}{#if r.hit}<mark>{r.text}</mark>{:else}{r.text}{/if}{/each}
-            </span>
-            <span class="dir">{h.path.slice(0, nameAt).replace(/\/$/, "")}</span>
-          </button>
-        {/each}
-        {#if f.indexTruncated && f.hits.length}
-          <div class="note">Only the first 200,000 files are indexed</div>
-        {/if}
-      </div>
-    {:else}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="list tree"
-        class:drop={dropDir !== null && dropDir === f.root}
-        bind:this={listEl}
-        data-drop-dir={f.root ?? ""}
-        oncontextmenu={rootMenu}
-        role="tree"
-        tabindex="-1"
-      >
-        {#each rows as r, i (r.kind === "entry" ? r.entry.path : r.kind === "mkdir" ? `mk:${r.dir}` : r.key)}
-          {#if r.kind === "entry"}
-            {@const e = r.entry}
-            {@const mark = f.gitMark(e.path)}
-            {@const idx = entryRows.indexOf(r)}
-            <button
-              class="row"
-              class:selected={f.selection.has(e.path)}
-              class:hidden-file={e.hidden}
-              class:drop={e.dir && dropDir === e.path}
-              style:--depth={r.depth}
-              role="treeitem"
-              aria-selected={f.selection.has(e.path)}
-              aria-expanded={e.dir ? f.openDirs.has(e.path) : undefined}
-              data-path={e.path}
-              data-drop-dir={e.dir ? e.path : undefined}
-              title={`${e.name}${e.symlink ? " (link)" : ""}${e.dir ? "" : `\n${formatSize(e.size)}`}${e.mtime ? ` · ${formatTime(e.mtime)}` : ""}`}
-              onclick={(ev) => clickEntry(ev, e)}
-              oncontextmenu={(ev) => menuFor(ev, e)}
-              onkeydown={(ev) => onRowKey(ev, e, idx, r.depth)}
-              ondblclick={() => e.dir && void f.setRoot(e.path)}
-            >
-              <span class="chev">
-                {#if e.dir}<Icon name={f.openDirs.has(e.path) ? "chevronDown" : "chevronRight"} size={12} />{/if}
-              </span>
-              <span class="ico" class:dir={e.dir}><Icon name={e.dir && f.openDirs.has(e.path) ? "folderOpen" : fileIcon(e.name, e.dir)} size={14} /></span>
-              <span class="name" class:git-changed={mark !== null} class:git-new={mark === "?" || mark === "A"} class:git-del={mark === "D"}>{e.name}</span>
-              {#if e.symlink}<span class="link">↪</span>{/if}
-              {#if mark}
-                <span class="mark" class:git-new={mark === "?" || mark === "A"} class:git-del={mark === "D"}>{mark === "?" ? "U" : mark}</span>
-              {:else if e.dir && f.gitDirty(e.path)}
-                <span class="dirty"></span>
-              {:else if !e.dir}
-                <span class="size">{formatSize(e.size)}</span>
-              {/if}
-            </button>
-          {:else if r.kind === "mkdir"}
-            <div class="row mk" style:--depth={r.depth}>
-              <span class="chev"></span>
-              <span class="ico dir"><Icon name="folderPlus" size={14} /></span>
-              <input
-                class="mk-input"
-                placeholder="Folder name"
-                bind:value={mkdirName}
-                onkeydown={mkdirKey}
-                onblur={() => (app.files.mkdir = null)}
-                use:focusOnMount
-              />
-            </div>
-          {:else}
-            <div class="note" class:error={r.error} style:--depth={r.depth}>{r.text}</div>
+    <div class="list-wrap">
+      {#if f.query.trim()}
+        <div
+          class="list"
+          class:drop={dropDir !== null && dropDir === f.root}
+          bind:this={listEl}
+          data-drop-dir={f.root ?? ""}
+        >
+          {#if f.indexError}
+            <div class="note error">{f.indexError}</div>
+          {:else if f.indexing && !f.hits.length}
+            <div class="note">Indexing files…</div>
+          {:else if !f.hits.length}
+            <div class="note">No matching files</div>
           {/if}
-          {#if i === rows.length - 1}<div class="tail"></div>{/if}
-        {/each}
-      </div>
-      {#if f.selection.size > 1}
-        <div class="selbar">
-          <span>{f.selection.size} selected</span>
-          <button class="btn sm" onclick={() => f.clearSelection()}>Clear</button>
+          {#each f.hits as h, i (h.path)}
+            {@const name = baseName(h.path)}
+            {@const nameAt = h.path.length - name.length}
+            <button class="row hit" onclick={() => openHit(h.path)} onkeydown={(e) => onHitKey(e, i)} title={h.path}>
+              <Icon name={fileIcon(name, false)} size={14} />
+              <span class="name">
+                {#each markRuns(name, h.positions.filter((p) => p >= nameAt).map((p) => p - nameAt)) as r, j (j)}{#if r.hit}<mark>{r.text}</mark>{:else}{r.text}{/if}{/each}
+              </span>
+              <span class="dir">{h.path.slice(0, nameAt).replace(/\/$/, "")}</span>
+            </button>
+          {/each}
+          {#if f.indexTruncated && f.hits.length}
+            <div class="note">Only the first 200,000 files are indexed</div>
+          {/if}
+        </div>
+      {:else}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="list tree"
+          class:drop={dropDir !== null && dropDir === f.root}
+          bind:this={listEl}
+          data-drop-dir={f.root ?? ""}
+          oncontextmenu={rootMenu}
+          role="tree"
+          tabindex="-1"
+        >
+          {#each rows as r, i (r.kind === "entry" ? r.entry.path : r.kind === "mkdir" ? `mk:${r.dir}` : r.key)}
+            {#if r.kind === "entry"}
+              {@const e = r.entry}
+              {@const mark = f.gitMark(e.path)}
+              {@const idx = entryRows.indexOf(r)}
+              {@const rowDropDir = e.dir ? e.path : (parentPath(e.path) ?? f.root ?? "")}
+              {@const isDropFolder = e.dir && dropDir === e.path}
+              {@const isDropChild = !e.dir && dropDir !== null && dropDir !== f.root && rowDropDir === dropDir}
+              {@const isUploaded = recentUpload !== null && recentUpload.paths.has(e.path)}
+              <button
+                class="row"
+                class:selected={f.selection.has(e.path)}
+                class:hidden-file={e.hidden}
+                class:drop={isDropFolder}
+                class:drop-child={isDropChild}
+                class:uploaded={isUploaded}
+                style:--depth={r.depth}
+                role="treeitem"
+                aria-selected={f.selection.has(e.path)}
+                aria-expanded={e.dir ? f.openDirs.has(e.path) : undefined}
+                data-path={e.path}
+                data-drop-dir={rowDropDir}
+                data-drop-folder={e.dir ? e.path : undefined}
+                title={`${e.name}${e.symlink ? " (link)" : ""}${e.dir ? "" : `\n${formatSize(e.size)}`}${e.mtime ? ` · ${formatTime(e.mtime)}` : ""}`}
+                onclick={(ev) => clickEntry(ev, e)}
+                oncontextmenu={(ev) => menuFor(ev, e)}
+                onkeydown={(ev) => onRowKey(ev, e, idx, r.depth)}
+                ondblclick={() => e.dir && void f.setRoot(e.path)}
+              >
+                <span class="chev">
+                  {#if e.dir}<Icon name={f.openDirs.has(e.path) ? "chevronDown" : "chevronRight"} size={12} />{/if}
+                </span>
+                <span class="ico" class:dir={e.dir}><Icon name={e.dir && f.openDirs.has(e.path) ? "folderOpen" : fileIcon(e.name, e.dir)} size={14} /></span>
+                <span class="name" class:git-changed={mark !== null} class:git-new={mark === "?" || mark === "A"} class:git-del={mark === "D"}>{e.name}</span>
+                {#if e.symlink}<span class="link">↪</span>{/if}
+                {#if isDropFolder}
+                  <span class="drop-pill"><Icon name="upload" size={11} /><span>Drop</span></span>
+                {:else if mark}
+                  <span class="mark" class:git-new={mark === "?" || mark === "A"} class:git-del={mark === "D"}>{mark === "?" ? "U" : mark}</span>
+                {:else if e.dir && f.gitDirty(e.path)}
+                  <span class="dirty"></span>
+                {:else if !e.dir}
+                  <span class="size">{formatSize(e.size)}</span>
+                {/if}
+              </button>
+            {:else if r.kind === "mkdir"}
+              <div class="row mk" style:--depth={r.depth} data-drop-dir={r.dir}>
+                <span class="chev"></span>
+                <span class="ico dir"><Icon name="folderPlus" size={14} /></span>
+                <input
+                  class="mk-input"
+                  placeholder="Folder name"
+                  bind:value={mkdirName}
+                  onkeydown={mkdirKey}
+                  onblur={() => (app.files.mkdir = null)}
+                  use:focusOnMount
+                />
+              </div>
+            {:else}
+              <div
+                class="note"
+                class:error={r.error}
+                class:drop-child={dropDir !== null && dropDir !== f.root && r.dir === dropDir}
+                style:--depth={r.depth}
+                data-drop-dir={r.dir}
+              >{r.text}</div>
+            {/if}
+            {#if i === rows.length - 1}<div class="tail"></div>{/if}
+          {/each}
+        </div>
+        {#if f.selection.size > 1}
+          <div class="selbar">
+            <span>{f.selection.size} selected</span>
+            <button class="btn sm" onclick={() => f.clearSelection()}>Clear</button>
+          </div>
+        {/if}
+      {/if}
+      {#if dropInfo}
+        <div class="drop-bar" role="status" aria-live="polite" title={dropInfo.full}>
+          <span class="drop-bar-ico"><Icon name="upload" size={13} /></span>
+          <span class="drop-bar-text">
+            <span class="drop-bar-action">
+              {dropInfo.items ? `${dropInfo.action} ${dropInfo.items} to` : `Drop to ${dropInfo.action.toLowerCase()} to`}
+            </span>
+            <span class="drop-bar-dest">
+              <Icon name="folderOpen" size={12} />
+              <span class="dest-path">
+                {#if dropInfo.parts.prefix}<span class="path-prefix">{dropInfo.parts.prefix}</span>{/if}<span class="path-leaf">{dropInfo.parts.leaf}</span>
+              </span>
+            </span>
+          </span>
         </div>
       {/if}
-    {/if}
+    </div>
   {/if}
   <Transfers />
 </aside>
@@ -672,11 +800,12 @@
     color: var(--text);
     font-weight: 600;
   }
-  .crumb:hover,
-  .crumb.drop {
+  .crumb:hover {
     background: var(--hover);
   }
   .crumb.drop {
+    background: var(--accent-soft);
+    color: var(--accent);
     box-shadow: inset 0 0 0 1.5px var(--accent);
   }
   .sep {
@@ -710,6 +839,13 @@
     box-shadow: none;
     font-size: 12.5px;
   }
+  .list-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .list {
     flex: 1;
     min-height: 0;
@@ -719,6 +855,7 @@
     flex-direction: column;
   }
   .list.drop {
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
     box-shadow: inset 0 0 0 2px var(--accent);
     border-radius: 12px;
   }
@@ -750,6 +887,115 @@
   .row.drop {
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+  .row.drop-child,
+  .note.drop-child {
+    background: color-mix(in srgb, var(--accent) 5%, transparent);
+  }
+  .row.uploaded {
+    animation: uploaded-flash 2.4s ease-out;
+  }
+  @keyframes uploaded-flash {
+    0% {
+      background: color-mix(in srgb, var(--green) 28%, transparent);
+      box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--green) 70%, transparent);
+    }
+    35% {
+      background: color-mix(in srgb, var(--green) 20%, transparent);
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--green) 50%, transparent);
+    }
+    100% {
+      background: transparent;
+      box-shadow: inset 0 0 0 1px transparent;
+    }
+  }
+  .drop-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .drop-bar {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    z-index: 3;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 12px;
+    background: var(--glass-strong);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--glass-border));
+    box-shadow: var(--shadow), 0 0 0 2px var(--accent-soft);
+    color: var(--text);
+  }
+  .drop-bar-ico {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  .drop-bar-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .drop-bar-action {
+    font-size: 11px;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .drop-bar-dest {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .drop-bar-dest > :global(svg) {
+    flex: none;
+  }
+  .dest-path {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .path-prefix {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.78;
+  }
+  .path-leaf {
+    flex: none;
+    white-space: nowrap;
   }
   .row.hidden-file .name {
     opacity: 0.6;

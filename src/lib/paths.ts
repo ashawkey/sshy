@@ -82,3 +82,46 @@ export function cdCommand(dir: string, powershell: boolean): string {
   if (powershell) return `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'`;
   return `cd -- '${dir.replace(/'/g, "'\\''")}'`;
 }
+
+/**
+ * Convert a Tauri `DragDropEvent` position into DOM CSS pixels for `elementFromPoint`.
+ * wry reports Win32 physical pixels on Windows (WebView2), but logical points / CSS pixels
+ * on macOS (WKWebView) and Linux (WebKitGTK) despite Tauri wrapping them in PhysicalPosition.
+ */
+export function dragClientPoint(
+  x: number,
+  y: number,
+  platform: string,
+  devicePixelRatio: number,
+): { x: number; y: number } {
+  if (platform === "windows") {
+    const ratio = devicePixelRatio > 0 ? devicePixelRatio : 1;
+    return { x: x / ratio, y: y / ratio };
+  }
+  return { x, y };
+}
+
+/**
+ * Short human-readable label for a drop target directory: relative path when under `root`,
+ * else `tildePath(dir, home)`.
+ */
+export function dropFolderLabel(dir: string, root: string | null, home: string | null): string {
+  if (root) {
+    const rel = relativeTo(root, dir);
+    if (rel === "") return dir === home ? "~" : baseName(dir);
+    if (rel !== null) return rel;
+  }
+  return tildePath(dir, home);
+}
+
+/**
+ * Split a display path into a shrinkable parent prefix and an always-visible leaf segment
+ * (e.g. `~/a/b/c` -> `{ prefix: "~/a/b", leaf: "/c" }`) so narrow UI never truncates the
+ * target folder name.
+ */
+export function splitDisplayPath(p: string): { prefix: string; leaf: string } {
+  const t = trimSep(p);
+  const i = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));
+  if (i <= 0 || /^[A-Za-z]:[\\/]?$/.test(t)) return { prefix: "", leaf: t };
+  return { prefix: t.slice(0, i), leaf: t.slice(i) };
+}

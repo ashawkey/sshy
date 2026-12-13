@@ -1,16 +1,31 @@
 <script lang="ts">
   import { app, LOCAL } from "../lib/app.svelte";
   import { formatSize } from "../lib/filetype";
-  import { baseName, tildePath } from "../lib/paths";
+  import { baseName, splitDisplayPath, tildePath } from "../lib/paths";
   import Icon from "./Icon.svelte";
 
   const list = $derived(app.files.transfers);
+
+  function openTarget(host: string, dir: string) {
+    if (app.selected !== host) app.selectHost(host);
+    const f = app.files.of(host);
+    f.view = "files";
+    if (f.root && f.isUnderRoot(dir)) {
+      if (dir !== f.root && !f.openDirs.has(dir)) f.toggleDir(dir, true);
+      app.files.revealTarget = { host, path: dir, seq: (app.files.revealTarget?.seq ?? 0) + 1 };
+    } else {
+      void f.setRoot(dir);
+    }
+  }
 </script>
 
 {#if list.length}
   <div class="transfers">
     {#each list as t (t.id)}
       {@const pct = t.total ? Math.min(100, (t.done / t.total) * 100) : t.state === "done" ? 100 : 0}
+      {@const displayTarget = t.dir === "up" ? tildePath(t.target, app.files.of(t.host).home) : t.target}
+      {@const parts = splitDisplayPath(displayTarget)}
+      {@const hostPrefix = t.dir === "up" && t.host !== LOCAL ? `${t.host}:` : ""}
       <div class="tr" class:error={t.state === "error"} class:done={t.state === "done"}>
         <Icon name={t.dir === "up" ? "upload" : "download"} size={13} />
         <div class="body">
@@ -30,9 +45,29 @@
             <div class="err" title={t.error}>{t.error}</div>
           {:else}
             <div class="bar"><span style:width="{pct}%"></span></div>
-            <div class="sub" title={t.target}>
-              {t.dir === "up" ? `to ${t.host === LOCAL ? "" : `${t.host}:`}${tildePath(t.target, app.files.of(t.host).home)}` : `into ${t.target}`}
-              {#if t.state === "running" && t.file && t.file !== t.label}· {baseName(t.file)}{/if}
+            <div class="sub">
+              {#if t.dir === "up"}
+                <button
+                  class="dest-btn"
+                  title={`Open ${hostPrefix}${displayTarget}`}
+                  onclick={() => openTarget(t.host, t.target)}
+                >
+                  <span class="dest-tag">to</span>
+                  <span class="dest-path">
+                    {#if hostPrefix || parts.prefix}<span class="path-prefix">{hostPrefix}{parts.prefix}</span>{/if}<span class="path-leaf">{parts.leaf}</span>
+                  </span>
+                </button>
+              {:else}
+                <span class="dest-static" title={t.target}>
+                  <span class="dest-tag">into</span>
+                  <span class="dest-path">
+                    {#if parts.prefix}<span class="path-prefix">{parts.prefix}</span>{/if}<span class="path-leaf">{parts.leaf}</span>
+                  </span>
+                </span>
+              {/if}
+              {#if t.state === "running" && t.file && t.file !== t.label}
+                <span class="cur-file" title={t.file}>· {baseName(t.file)}</span>
+              {/if}
             </div>
           {/if}
         </div>
@@ -118,6 +153,62 @@
   .err {
     font-size: 11px;
     color: var(--text-3);
+  }
+  .sub {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .dest-btn,
+  .dest-static {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0;
+    text-align: left;
+    color: var(--text-3);
+    font-size: 11px;
+  }
+  .dest-btn {
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .dest-btn:hover {
+    color: var(--accent);
+  }
+  .dest-btn:hover .path-leaf {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+  .dest-tag {
+    flex: none;
+  }
+  .dest-path {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .path-prefix {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .path-leaf {
+    flex: none;
+    white-space: nowrap;
+    color: var(--text-2);
+    font-weight: 550;
+  }
+  .cur-file {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

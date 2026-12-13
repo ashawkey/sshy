@@ -1,6 +1,7 @@
 <!doctype html><html><head><meta charset="UTF-8"/><title>preview</title></head><body><div id="app"></div>
 <script type="module">
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
 const q = new URLSearchParams(location.search);
 mockWindows("main");
 try { q.get("theme") ? localStorage.setItem("sshy.theme", q.get("theme")) : localStorage.removeItem("sshy.theme"); } catch {}
@@ -109,6 +110,24 @@ function mockFiles(cmd, a) {
       fsTree[p] = [];
       return p;
     }
+    case "files_exists": {
+      const items = fsTree[a.dir] || [];
+      return (a.names || []).filter((n) => items.includes(n) || items.includes(`${n}/`));
+    }
+    case "files_transfer": {
+      const ch = a.onEvent;
+      const dest = a.destDir;
+      const names = (a.sources || []).map((s) => s.split(/[\\/]/).pop());
+      setTimeout(() => ch?.onmessage({ type: "progress", done: 1024, total: 2048, files: names.length, file: names[0] || "" }), 40);
+      setTimeout(() => {
+        if (fsTree[dest]) {
+          for (const nm of names) if (nm && !fsTree[dest].includes(nm)) fsTree[dest].push(nm);
+        }
+        ch?.onmessage({ type: "progress", done: 2048, total: 2048, files: names.length, file: names[0] || "" });
+        ch?.onmessage({ type: "done" });
+      }, 120);
+      return null;
+    }
     case "files_read": {
       const nm = name(a.path);
       if (nm.endsWith(".png")) return { path: a.path, name: nm, size: PNG.length, mtime: Math.floor(now / 1000) - 60, kind: "image", mime: "image/png", text: null, truncated: false, tail: false };
@@ -137,6 +156,85 @@ function mockFiles(cmd, a) {
   }
 }
 if (q.get("files")) setTimeout(() => window.__app.toggleFiles(true), 300);
+if (q.get("drop") === "hover") setTimeout(async () => {
+  await window.__app.files.of("gpu-node-01").setRoot("/home/dev/projects/diffusion");
+  document.getAnimations().forEach((a) => { try { a.finish(); } catch {} });
+  await new Promise((r) => setTimeout(r, 80));
+  const row = document.querySelector('.files .row[data-path="/home/dev/projects/diffusion/configs"]');
+  if (!row) return;
+  const r = row.getBoundingClientRect();
+  const pos = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  await emit("tauri://drag-enter", { paths: ["/Users/dev/Desktop/report.pdf"], position: pos });
+  await emit("tauri://drag-over", { position: pos });
+}, 900);
+if (q.get("drop") === "done") setTimeout(async () => {
+  await window.__app.files.of("gpu-node-01").setRoot("/home/dev/projects/diffusion");
+  document.getAnimations().forEach((a) => { try { a.finish(); } catch {} });
+  await new Promise((r) => setTimeout(r, 80));
+  const row = document.querySelector('.files .row[data-path="/home/dev/projects/diffusion/configs"]');
+  if (!row) return;
+  const r = row.getBoundingClientRect();
+  const pos = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  await emit("tauri://drag-enter", { paths: ["/Users/dev/Desktop/report.pdf"], position: pos });
+  await emit("tauri://drag-drop", { paths: ["/Users/dev/Desktop/report.pdf"], position: pos });
+}, 900);
+if (q.get("test") === "files-drop") setTimeout(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const center = (sel) => {
+    const r = document.querySelector(sel)?.getBoundingClientRect();
+    return r ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+  };
+  const res = {};
+  try {
+    window.__app.toggleFiles(true);
+    await sleep(450);
+    document.getAnimations().forEach((a) => { try { a.finish(); } catch {} });
+    await sleep(50);
+    res.platform = window.__app.platform;
+    res.dpr = window.devicePixelRatio;
+    // 1. Hover collapsed subfolder "configs" using macOS logical coordinates (even under dpr=2)
+    const cfgPos = center('.files .row[data-path="/home/dev/projects/diffusion/configs"]');
+    res.cfgPos = cfgPos;
+    await emit("tauri://drag-enter", { paths: ["/Users/dev/Desktop/report.pdf"], position: cfgPos });
+    await emit("tauri://drag-over", { position: cfgPos });
+    await sleep(60);
+    res.hoverFolder = {
+      rowDrop: !!document.querySelector('.files .row.drop[data-path="/home/dev/projects/diffusion/configs"]'),
+      pill: document.querySelector(".files .drop-pill")?.textContent?.trim() ?? null,
+      barAction: document.querySelector(".files .drop-bar-action")?.textContent?.trim() ?? null,
+      barDest: document.querySelector(".files .drop-bar-dest .dest-path")?.textContent?.trim() ?? null,
+    };
+    // 2. Wait for spring-loaded auto-expand (~650ms)
+    await sleep(720);
+    res.springExpanded = window.__app.files.of("gpu-node-01").openDirs.has("/home/dev/projects/diffusion/configs");
+    // 3. Move over child file "base.yaml" inside expanded "configs" -> should still target "configs", not root
+    const childPos = center('.files .row[data-path="/home/dev/projects/diffusion/configs/base.yaml"]');
+    await emit("tauri://drag-over", { position: childPos });
+    await sleep(60);
+    res.hoverChildFile = {
+      folderStillHighlighted: !!document.querySelector('.files .row.drop[data-path="/home/dev/projects/diffusion/configs"]'),
+      childTinted: !!document.querySelector('.files .row.drop-child[data-path="/home/dev/projects/diffusion/configs/base.yaml"]'),
+      barDest: document.querySelector(".files .drop-bar-dest .dest-path")?.textContent?.trim() ?? null,
+    };
+    // 4. Drop onto collapsed empty subfolder "data"
+    const dataPos = center('.files .row[data-path="/home/dev/projects/diffusion/data"]');
+    await emit("tauri://drag-over", { position: dataPos });
+    await sleep(40);
+    await emit("tauri://drag-drop", { paths: ["/Users/dev/Desktop/report.pdf"], position: dataPos });
+    await sleep(300);
+    res.afterDrop = {
+      barGone: !document.querySelector(".files .drop-bar"),
+      dataExpanded: window.__app.files.of("gpu-node-01").openDirs.has("/home/dev/projects/diffusion/data"),
+      uploadedRowVisible: !!document.querySelector('.files .row[data-path="/home/dev/projects/diffusion/data/report.pdf"]'),
+      uploadedRowFlashed: !!document.querySelector('.files .row.uploaded[data-path="/home/dev/projects/diffusion/data/report.pdf"]'),
+      transferDest: document.querySelector(".transfers .dest-path")?.textContent?.trim() ?? null,
+      toast: window.__app.toast,
+    };
+  } catch (e) {
+    res.error = String(e);
+  }
+  const out = document.createElement("pre"); out.id = "filesdroptest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 600);
 if (q.get("open")) setTimeout(() => window.__app.files.openViewer({ host: "gpu-node-01", path: `/home/dev/projects/diffusion/${q.get("open")}`, tab: q.get("tab") || undefined }), 900);
 if (q.get("test") === "files") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -375,7 +473,7 @@ mockIPC((cmd, args) => {
     case "plugin:window|is_focused": return false;
     default: return null;
   }
-});
+}, { shouldMockEvents: true });
 const { app } = await import("/src/lib/app.svelte.ts");
 window.__app = app;
 await import("/src/main.ts");
