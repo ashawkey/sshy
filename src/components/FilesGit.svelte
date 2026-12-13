@@ -59,15 +59,13 @@
       {:else}
         <span class="branch muted">{f.gitLoading ? "Checking…" : "Not a git repository"}</span>
       {/if}
-      <button class="icon-btn sm" class:spin={f.gitLoading} title="Check again{stale && f.root ? ` (in ${baseName(f.root)})` : ''}" aria-label="Check again" onclick={() => void f.checkGit()}>
-        <Icon name="refresh" size={13} />
-      </button>
+      {#if g?.root && f.gitLoading}<span class="ab" role="status">Checking…</span>{/if}
     </div>
     {#if g?.root}
       <div class="where" title={g.root}>{tildePath(g.root, f.home)}</div>
     {/if}
     {#if stale && f.root}
-      <button class="stale" onclick={() => void f.checkGit()}>Showing {baseName(f.gitFor ?? "")} · check {baseName(f.root)} instead</button>
+      <div class="stale">Showing {baseName(f.gitFor ?? "")} · Refresh to check {baseName(f.root)}</div>
     {/if}
     <div class="list">
       {#if f.gitError}
@@ -120,7 +118,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 2px 8px 2px 12px;
+    padding: 6px 8px 6px 12px;
   }
   .branch {
     flex: 1;
@@ -261,13 +259,5 @@
   .note.error {
     color: var(--red);
     word-break: break-word;
-  }
-  .spin :global(svg) {
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
 </style>

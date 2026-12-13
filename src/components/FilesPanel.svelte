@@ -4,9 +4,10 @@
   import { app, LOCAL } from "../lib/app.svelte";
   import { files as filesApi, type FileEntry } from "../lib/api";
   import { errText, sortEntries, type FilesView, type HostFiles, type SortKey } from "../lib/files.svelte";
+  import { normalizePath } from "../lib/filelinks";
   import { fileIcon, formatSize, formatTime } from "../lib/filetype";
   import { markRuns } from "../lib/fuzzy";
-  import { baseName, isWindowsPath, joinPath, parentPath, pathCrumbs, tildePath } from "../lib/paths";
+  import { baseName, isWindowsPath, joinPath, parentPath, pathCrumbs, resolveWorkdir, tildePath } from "../lib/paths";
   import { entryMenu, openFile, upload } from "../lib/fileActions";
   import Icon from "./Icon.svelte";
   import FilesSearch from "./FilesSearch.svelte";
@@ -17,6 +18,20 @@
   const f = $derived(app.files.of(host));
   const mac = $derived(app.platform === "macos");
   const mod = $derived(mac ? "⌘" : "Ctrl+Shift+");
+  const terminalDir = $derived(f.home ? resolveWorkdir(app.focusedWorkdir(), f.home) : null);
+  const gitView = $derived(f.view === "git");
+  const jumpToTerminal = $derived(
+    !!(!gitView && f.root && terminalDir && !f.error && normalizePath(f.root) !== normalizePath(terminalDir)),
+  );
+  const refreshLabel = $derived(
+    gitView ? "Refresh Git status" : jumpToTerminal ? "Go to the terminal's directory and refresh" : "Refresh current folder",
+  );
+
+  function refreshPanel() {
+    if (gitView && f.root && !f.error) return f.checkGit();
+    if (jumpToTerminal) return app.syncFilesToTerminal();
+    return f.refresh(app.focusedWorkdir());
+  }
 
   // The file panel is open on this host: connect (once per host; retries on host switch after an error).
   $effect(() => {
@@ -351,11 +366,15 @@
       {/each}
     </div>
     <div class="actions">
-      <button class="icon-btn sm" title="Go to the terminal's directory ({mod}J)" aria-label="Go to the terminal's directory" onclick={() => void app.syncFilesToTerminal()}>
-        <Icon name="target" size={14} />
-      </button>
-      <button class="icon-btn sm" title="Refresh" aria-label="Refresh" onclick={() => void f.refresh(app.focusedWorkdir())}>
-        <Icon name="refresh" size={14} />
+      <button
+        class="icon-btn sm"
+        class:directory-mismatch={jumpToTerminal}
+        title={jumpToTerminal ? `${refreshLabel} (${mod}J)` : refreshLabel}
+        aria-label={refreshLabel}
+        disabled={gitView && f.gitLoading}
+        onclick={() => void refreshPanel()}
+      >
+        <Icon name={jumpToTerminal ? "target" : "refresh"} size={14} />
       </button>
       <button class="icon-btn sm" title="Close ({mod}O)" aria-label="Close file panel" onclick={() => app.toggleFiles(false)}>
         <Icon name="close" size={14} />
@@ -584,6 +603,13 @@
   .actions {
     display: flex;
     gap: 1px;
+  }
+  .icon-btn.directory-mismatch {
+    background: color-mix(in srgb, var(--orange) 32%, transparent);
+    color: var(--text);
+  }
+  .icon-btn.directory-mismatch:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--orange) 48%, transparent);
   }
   .state {
     padding: 24px 16px;

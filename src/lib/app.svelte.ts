@@ -347,7 +347,8 @@ class AppState {
   focusedWorkdir(): string | null {
     const id = this.focused;
     if (!id) return null;
-    return this.sessions.get(id)?.workdir ?? this.term(id)?.workdir ?? null;
+    // TermSession is not reactive; onWorkdir mirrors updates into TermInfo.
+    return this.term(id)?.workdir ?? null;
   }
 
   /** Show / hide the file panel; showing it is what connects to the host. */
@@ -425,7 +426,7 @@ class AppState {
         return;
       }
       f.view = "files";
-      await f.setRoot(st.path);
+      await f.setRoot(st.path, { refresh: true });
     } catch (e) {
       this.showToast(errText(e));
     }

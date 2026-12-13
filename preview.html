@@ -173,10 +173,45 @@ if (q.get("test") === "files") setTimeout(async () => {
   window.__app.files.of("gpu-node-01").view = "files";
   await sleep(100);
   res.marks = [...document.querySelectorAll(".files .row .mark")].map((e) => e.textContent);
-  // Sync to terminal: t1's prompt says ~/projects/diffusion.
-  window.__app.files.of("gpu-node-01").setRoot("/home/dev");
-  await window.__app.syncFilesToTerminal();
-  res.synced = window.__app.files.of("gpu-node-01").root;
+  // The same button refreshes when aligned and jumps + refreshes when highlighted.
+  const f = window.__app.files.of("gpu-node-01");
+  const sync = document.querySelector('.files button[aria-label="Refresh current folder"]');
+  sync.style.transition = "none";
+  const highlighted = () => sync.classList.contains("directory-mismatch");
+  const beforeCwd = window.__fileCalls.length;
+  res.initiallyAligned = !highlighted();
+  window.__chs.t1.onmessage({ type: "cwd", path: "/home/dev/projects/./" });
+  await sleep(100);
+  res.cwdChangedLazily = highlighted() && f.root === res.root && window.__fileCalls.length === beforeCwd;
+  res.mismatchBackground = getComputedStyle(sync).backgroundColor;
+  f.view = "git";
+  await sleep(100);
+  res.gitHasDuplicateRefresh = !!document.querySelector('.files .git [aria-label="Check again"]');
+  const beforeGitRefresh = window.__fileCalls.length;
+  res.gitRefreshLabel = sync.getAttribute("aria-label");
+  res.gitRefreshIsTarget = highlighted();
+  sync.click();
+  await sleep(100);
+  res.gitRefreshCalls = window.__fileCalls.slice(beforeGitRefresh);
+  res.gitRefreshFolder = f.gitFor;
+  res.rootAfterGitRefresh = f.root;
+  f.view = "files";
+  await sleep(100);
+  res.jumpLabel = sync.getAttribute("aria-label");
+  const listingsSince = (i) => window.__fileCalls.slice(i).filter((c) => c === "files_list").length;
+  const beforeJump = window.__fileCalls.length;
+  sync.click();
+  await sleep(100);
+  res.jumpListings = listingsSince(beforeJump);
+  res.syncClearsHighlight = !highlighted();
+  res.alignedBackground = getComputedStyle(sync).backgroundColor;
+  res.synced = f.root;
+  const beforeRefresh = window.__fileCalls.length;
+  res.refreshLabel = sync.getAttribute("aria-label");
+  sync.click();
+  await sleep(100);
+  res.refreshKeepsCurrentFolder = f.root === res.synced && listingsSince(beforeRefresh) === res.jumpListings
+    && !window.__fileCalls.slice(beforeRefresh).includes("files_stat");
   // cd here at the prompt
   window.__writes = [];
   window.__app.cdInTerminal("gpu-node-01", "/home/dev/it's here");

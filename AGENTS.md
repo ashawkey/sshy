@@ -276,8 +276,10 @@ window cancels the request. The permissions for these are in `capabilities/defau
 on first use and shared by the host's tabs: root folder, open folders (lazy listings, re-listed by Refresh
 only), selection, fuzzy-find index (30 s TTL, built on the first query), search and git state. The panel is
 the third grid column of `App.svelte` (resizable, width in `session.json` with each host's root and open
-folders); it always starts closed, and opening it (`toggleFiles`) is what calls `start` and connects. Sync
-(`syncFilesToTerminal`) resolves the focused terminal's `workdir` (`~` via `files_home`) and stats it;
+folders); it always starts closed, and opening it (`toggleFiles`) is what calls `start` and connects.
+The Refresh button re-lists the current folder and its expanded subfolders. When the focused terminal's
+working directory differs, the same button highlights without making requests; clicking it first jumps
+via `syncFilesToTerminal` (resolve `~`, stat the target), then refreshes there.
 `cdInTerminal` types `cd -- '<dir>'` (PowerShell: `Set-Location -LiteralPath`) only when
 `TermSession.atPrompt`. The breadcrumb bar doubles as a Go-to-Path input (clicking its empty area, double-clicking,
 or its edit button) that jumps to a directory or opens a file directly. `FileViewer` overlays the terminal area

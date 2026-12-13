@@ -229,16 +229,20 @@ export class HostFiles {
     this.indexTruncated = false;
   }
 
-  async setRoot(dir: string) {
+  async setRoot(dir: string, { refresh = false } = {}) {
     this.root = dir;
     this.query = "";
     this.hits = [];
-    this.invalidateIndex();
     this.selection = new Set();
     this.anchor = null;
     this.error = null;
     this.onChange();
-    await this.loadDir(dir);
+    if (refresh) {
+      await this.refresh();
+    } else {
+      this.invalidateIndex();
+      await this.loadDir(dir);
+    }
   }
 
   /** Re-list the root and every open folder below it (or retry if disconnected). */
