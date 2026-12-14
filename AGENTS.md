@@ -36,6 +36,7 @@ src/                        Svelte 5 frontend
   lib/theme.ts              system/light/dark choice and change notifications
   lib/fontsize.ts           terminal font size: zoom steps, clamping, persistence
   lib/alert.ts              app-icon alert (badge / overlay / attention) for things that gave up
+  lib/reconnect.ts          per-host ssh reconnect state machine and retry limits
   lib/files.svelte.ts       file browser state: per-host HostFiles, panel, viewer, transfers
   lib/fileActions.ts        open / download / upload / context-menu items for files
   lib/highlight.ts          highlight.js + Markdown / notebook rendering (lazy chunk, loaded by the viewer)
@@ -245,17 +246,19 @@ the program name, skipping `sudo`/`env`/`VAR=…` wrappers), shows it if it is s
 clears it when a prompt reappears (`isPromptLine` requires `<char> ` before the cursor). Idle ssh tabs show
 the prompt's directory (`promptCwd`); the fallback is the OSC title, then the host.
 
-**Reconnects** are per host, not per tab (`hostLost` / `runAttempt` / `reconnectHost` in
-`app.svelte.ts`):
+**Reconnects** are per host, not per tab (`lib/reconnect.ts`, wired via `hostLost` / `runAttempt` /
+`reconnectHost` in `app.svelte.ts`):
 
 - ssh exiting with 255 means a connection failure. The tab goes to `reconnecting` and reports the last output
   line (ssh's error) and whether it had been healthy.
-- The first failure of a round schedules the next attempt (1, 3, 5, 10, 20, 30 s); failures from the host's
+- The first failure of a round schedules the next attempt (1, 5, 10 s); failures from the host's
   other tabs during that round join it without being counted. An attempt reconnects all waiting tabs of the
   host.
-- After `MAX_HOST_FAILURES` (6) the host is `failed` and waits for the user. A connection that stays up for
+- After `MAX_HOST_FAILURES` (3) the host is `failed` and waits for the user. A connection that stays up for
   12 s (`HEALTHY_AFTER`, longer than `ConnectTimeout`) clears the host's state.
-- `system-resumed` and the browser `online` event retry every failing host, including failed ones.
+- `system-resumed` and the browser `online` event immediately fire pending backoff timers for hosts still
+  `retrying` (without resetting `failures`), and never revive `failed` hosts so background wake/network events
+  cannot loop forever.
 - Any other exit code is the remote shell's own exit, which shows the exit bar with no automatic retry.
 
 **Sidebar** — groups are derived, not stored: *Connected* = hosts with open tabs. The user's order is one

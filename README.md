@@ -148,10 +148,11 @@ marked urgent on Linux. The mark goes away once the problem is fixed.
 
 ### Reconnecting
 
-When an ssh connection drops, sshy reconnects that host's terminals by itself, after 1, 3, 5, 10, 20 and
-30 seconds. The terminal shows ssh's error message, a countdown and **Reconnect now**. After 6 failed retries
-sshy stops and waits — the host's tab count turns red in the sidebar — until you click **Reconnect** (or press
-Enter in the terminal). Waking from sleep or regaining the network retries right away.
+When an ssh connection drops, sshy reconnects that host's terminals by itself, after 1, 5 and 10 seconds. The
+terminal shows ssh's error message, a countdown and **Reconnect now**. After 3 failed retries sshy stops and
+waits — the host's tab count turns red in the sidebar — until you click **Reconnect** (or press Enter in the
+terminal). Waking from sleep or regaining the network runs any pending retry right away without restarting
+hosts that already stopped.
 
 If you end a session yourself (`exit`), the tab stays open with a **Reconnect** button.
 

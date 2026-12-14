@@ -28,8 +28,16 @@ import { files as filesApi } from "./api";
 import { errText, FilesState, type SavedFiles } from "./files.svelte";
 import { FileStatCache, type TerminalLink } from "./filelinks";
 import { cdCommand, parentPath, relativeTo, resolveWorkdir } from "./paths";
+import {
+  HOST_RETRY_DELAYS,
+  MAX_HOST_FAILURES,
+  onHostLost,
+  onManualReconnect,
+  shouldWakeRetry,
+  type HostConn,
+} from "./reconnect";
 
-export { TUNNELS_TAB };
+export { HOST_RETRY_DELAYS, MAX_HOST_FAILURES, TUNNELS_TAB, type HostConn };
 export const LOCAL = "@local";
 const LAYOUT_KEY = "session.json";
 
@@ -52,21 +60,6 @@ export interface TermInfo {
   /** Extra state info, e.g. exit code. */
   detail?: StateDetail;
 }
-
-/** Per-host reconnect state, shared by all of the host's tabs. */
-export interface HostConn {
-  /** retrying: waiting for / running the next attempt. failed: gave up, waits for the user. */
-  state: "retrying" | "failed";
-  failures: number;
-  /** When the next attempt fires (ms epoch); unset while an attempt runs. */
-  retryAt?: number;
-  /** ssh's last error message. */
-  error?: string;
-}
-
-/** Delay before reconnect attempt n (seconds); after the last one we stop. */
-export const HOST_RETRY_DELAYS = [1, 3, 5, 10, 20, 30];
-export const MAX_HOST_FAILURES = HOST_RETRY_DELAYS.length;
 
 export const SIDEBAR_DEFAULT = 272;
 export const SIDEBAR_MIN = 190;
@@ -283,8 +276,8 @@ class AppState {
     void listen<TunnelStatus>("tunnel-status", (e) => {
       this.statuses[e.payload.id] = e.payload;
     });
-    // After wake-up or when the network returns, retry failing hosts now,
-    // including ones that had given up.
+    // After wake-up or when the network returns, fire any pending retry
+    // backoff immediately (hosts that already gave up stay stopped for the user).
     void listen<number>("system-resumed", () => this.retryAllHosts());
     window.addEventListener("online", () => this.retryAllHosts());
 
@@ -775,32 +768,22 @@ class AppState {
    * wait for the user.
    */
   private hostLost(host: string, error: string, healthy: boolean) {
-    const prev = this.hostConn[host];
-    const c: HostConn = prev ? { ...prev } : { state: "retrying", failures: 0 };
-    if (error) c.error = error;
-    if (this.hostTimers.has(host) || c.state === "failed") {
-      this.hostConn[host] = c; // this round is already scheduled, or we gave up
-      return;
-    }
-    // A connection that had been working dropped: start counting afresh.
-    if (healthy) c.failures = 0;
-    c.failures++;
-    if (c.failures > MAX_HOST_FAILURES) {
-      c.state = "failed";
-      c.retryAt = undefined;
-    } else {
-      const delay = HOST_RETRY_DELAYS[c.failures - 1] * 1000;
-      c.state = "retrying";
-      c.retryAt = Date.now() + delay;
+    const { conn, delayMs } = onHostLost(
+      this.hostConn[host],
+      error,
+      healthy,
+      this.hostTimers.has(host),
+    );
+    if (delayMs !== null) {
       this.hostTimers.set(
         host,
         setTimeout(() => {
           this.hostTimers.delete(host);
           this.runAttempt(host);
-        }, delay),
+        }, delayMs),
       );
     }
-    this.hostConn[host] = c;
+    this.hostConn[host] = conn;
   }
 
   /** Reconnect every waiting terminal of `host` (one attempt round). */
@@ -817,14 +800,22 @@ class AppState {
     const timer = this.hostTimers.get(host);
     if (timer) clearTimeout(timer);
     this.hostTimers.delete(host);
-    const c = this.hostConn[host];
-    if (c) this.hostConn[host] = { state: "retrying", failures: 0, error: c.error };
+    const next = onManualReconnect(this.hostConn[host]);
+    if (next) this.hostConn[host] = next;
     this.runAttempt(host);
   }
 
   private retryAllHosts() {
     for (const c of this.fileStatCaches.values()) c.clear();
-    for (const host of Object.keys(this.hostConn)) this.reconnectHost(host);
+    // Only wake hosts still waiting on a backoff timer: never revive hosts that
+    // already gave up, and never reset the failure count (otherwise repeated
+    // wake / online events loop forever in the background).
+    for (const host of Object.keys(this.hostConn)) {
+      if (!shouldWakeRetry(this.hostConn[host], this.hostTimers.has(host))) continue;
+      clearTimeout(this.hostTimers.get(host)!);
+      this.hostTimers.delete(host);
+      this.runAttempt(host);
+    }
     if (this.files.open && this.files.hosts[this.selected]?.error) {
       void this.files.hosts[this.selected].retry(this.focusedWorkdir());
     }
