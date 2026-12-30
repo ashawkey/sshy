@@ -467,6 +467,8 @@ mockIPC((cmd, args) => {
     case "plugin:opener|open_url":
       (window.__opened ||= []).push(args.url);
       return null;
+    case "plugin:clipboard-manager|read_text":
+      return q.get("test") === "selection" ? new Promise((r) => setTimeout(() => r("a\nb"), 20)) : null;
     case "plugin:clipboard-manager|write_text":
       (window.__copied ||= []).push(args.text);
       return null;
@@ -509,6 +511,50 @@ if (q.get("test") === "keys") setTimeout(async () => {
   press("ArrowLeft", { metaKey: true }); res.vim_cmdLeft = take();
   press("ArrowRight", { metaKey: true }); res.vim_cmdRight = take();
   const out = document.createElement("pre"); out.id = "keytest"; out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
+if (q.get("test") === "selection") setTimeout(async () => {
+  const s = app.sessions.get("t1"), t = s.term;
+  const osc = (msg) => `\x1b]777;selection;${msg}\x07`;
+  const begin = osc("begin;edit-keys") + osc("copy-key") + osc("app-menu");
+  const enter = "\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h";
+  const copy = "\x1b[99;6u", response = "\x1b]52;c;5LitCQo=\x07";
+  const drain = () => new Promise((resolve) => t.write("", resolve));
+  const output = (data) => window.__chs.t1.onmessage({ type: "data", data });
+  const key = (k) => t.textarea.dispatchEvent(new KeyboardEvent("keydown", {
+    key: k, code: "Key" + k.toUpperCase(), keyCode: k.toUpperCase().charCodeAt(0),
+    metaKey: true, bubbles: true, cancelable: true,
+  }));
+  const take = () => (window.__writes || []).splice(0).join("");
+  const res = {};
+  t.focus();
+  window.__copied = [];
+  output(enter + begin + "\x1b[Hold" + osc("set;b2xk"));
+  await drain();
+  take();
+  res.private = !window.__copied.length;
+  t.select(0, 0, 3);
+  key("c");
+  res.native = !take() && window.__copied.pop() === "old";
+  key("a"); key("c");
+  res.orderedCopy = take() === "\x01" + copy && !window.__copied.length;
+  output(response);
+  await drain();
+  res.exact = window.__copied.pop() === "中\t\n";
+  key("v"); key("c");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  res.orderedPaste = take() === "\x1b[200~a\rb\x1b[201~" + copy;
+  key("v"); output(osc("end"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  res.cancelPaste = !take();
+  // History and queued output from the previous PTY must not leak past reconnect.
+  s.restoreHistory(enter + begin + response);
+  output(enter + begin + response);
+  s.retryNow();
+  await drain();
+  res.reconnected = !window.__copied.length && !s.canCopy && t.buffer.active.type === "normal"
+    && t.modes.mouseTrackingMode === "none" && !t.modes.bracketedPasteMode;
+  const out = document.createElement("pre"); out.id = "selectiontest";
+  out.textContent = JSON.stringify(res); document.body.appendChild(out);
 }, 1500);
 if (q.get("test") === "ime") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

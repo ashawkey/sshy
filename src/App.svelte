@@ -20,6 +20,7 @@
       const s = matchShortcut(e);
       if (!s) return;
       if (app.quickSwitchOpen && s !== "quickSwitch") return;
+      if (!app.files.viewer && !app.contextMenu && app.focused && app.sessions.get(app.focused)?.ownsShortcut(e)) return;
       app.closeContextMenu();
       e.preventDefault();
       e.stopPropagation();

@@ -13,6 +13,7 @@ import { ImeInputGuard, keySequence, osc52Text, safeWebUrl } from "./keys";
 import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
 import { findFileCandidates, parseFileUri, resolveFileCandidates, type TerminalLink } from "./filelinks";
 import { tildePath } from "./paths";
+import { TerminalSelection } from "./terminalSelection";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
 
@@ -52,6 +53,7 @@ export interface SessionHooks {
   requestRetry(): void;
   /** Return true if the key event is an app shortcut (terminal must ignore it). */
   isAppShortcut(e: KeyboardEvent): boolean;
+  notify(message: string): void;
   /** Right-click on the terminal: open the glass context menu at `(x, y)`. */
   onContextMenu(req: { x: number; y: number; link: TerminalLink | null }): void;
   /** File-path link resolution & preview opening on this terminal's host. */
@@ -183,6 +185,10 @@ export class TermSession {
   /** Restored history is being parsed: xterm may answer queries in it, and
    *  those answers must not reach the shell as typed input. */
   private replaying = false;
+  private drainId = 0;
+  private pendingPaste: Array<() => void> | null = null;
+  private selection = new TerminalSelection();
+  private copyKeyDown = false;
   /** Where the shell is: the local shell's cwd, or for ssh the prompt's
    *  directory. New shells (restarts, reconnects, restored tabs) start there. */
   workdir: string | null = null;
@@ -254,11 +260,28 @@ export class TermSession {
     this.term.onBinary((d) => this.onBinary(d));
     this.term.onTitleChange((t) => this.hooks.onTitle(t));
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
+    this.term.buffer.onBufferChange(() => this.resetSelection());
+    this.term.parser.registerOscHandler(777, (data) => {
+      if (this.replaying || this.disposed || !this.ptyId) return false;
+      const previous = this.selection.profile;
+      const handled = this.selection.report(data, this.term.buffer.active.type === "alternate");
+      if (previous !== this.selection.profile) {
+        this.copyKeyDown = false;
+        this.pendingPaste = null;
+        this.term.clearSelection();
+        this.leaveLink();
+      }
+      return handled;
+    });
     // OSC 52: programs (tmux, vim, …) copy to the system clipboard. Reads are
     // swallowed unanswered.
     this.term.parser.registerOscHandler(52, (payload) => {
+      if (this.replaying || this.disposed || !this.ptyId) return true;
       const text = osc52Text(payload);
-      if (text !== null && !this.replaying) void writeText(text).catch(() => {});
+      if (text !== null) {
+        if (!this.selection.profile) void writeText(text).catch(() => {});
+        else if (this.activeProfile && this.hasInputFocus) this.writeSelection(text);
+      }
       return true;
     });
     // OSC 7 (file://host/path) & OSC 9;9 (Windows Terminal / PowerShell):
@@ -277,7 +300,37 @@ export class TermSession {
       return true;
     });
 
+    // Capture before xterm's WebKit right-click handler can select a word.
+    // A normal application right-click still travels through xterm's SGR path.
+    this.el.addEventListener("mousedown", (e) => {
+      if (!this.activeProfile) return;
+      if (e.button === 2 && !this.delegateMenu(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      } else if (e.button === 0) {
+        const native = isMac ? e.altKey && this.term.options.macOptionClickForcesSelection : e.shiftKey;
+        if (!native) {
+          this.term.clearSelection();
+          this.selection.invalidate();
+        }
+      }
+    }, true);
+    this.el.addEventListener("contextmenu", (e) => {
+      if (this.activeProfile) this.showMenu(e);
+    }, true);
+    // Outside the profile let xterm handle its own selection before opening the menu.
     this.el.addEventListener("contextmenu", (e) => this.showMenu(e));
+    // The native macOS Edit menu may dispatch Copy without a DOM keydown.
+    this.el.addEventListener("copy", (e) => {
+      if (!this.activeProfile || !this.hasInputFocus) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.copyKeyDown) this.copy();
+    }, true);
+    this.el.addEventListener("focusout", () => {
+      this.copyKeyDown = false;
+      this.pendingPaste = null;
+    });
     this.el.addEventListener("mouseleave", () => {
       this.linkProvideSeq++;
       this.leaveLink();
@@ -290,7 +343,7 @@ export class TermSession {
   private openLink(e: MouseEvent, uri: string) {
     // xterm's Linkifier fires `activate` on any mouseup inside a link, even
     // right-clicks or drag selections.
-    if (e.button !== 0 || this.term.hasSelection()) return;
+    if (e.button !== 0 || this.term.hasSelection() || this.activeProfile) return;
     const url = safeWebUrl(uri);
     if (url) {
       void openUrl(url).catch(() => {});
@@ -319,6 +372,7 @@ export class TermSession {
   }
 
   private hoverLink(e: MouseEvent, uri: string) {
+    if (this.activeProfile) return;
     const seq = ++this.hoverSeq;
     const url = safeWebUrl(uri);
     if (url) {
@@ -414,7 +468,7 @@ export class TermSession {
 
   private provideFileLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
     const seq = ++this.linkProvideSeq;
-    const logical = this.readLogicalLine(bufferLineNumber - 1);
+    const logical = this.activeProfile ? null : this.readLogicalLine(bufferLineNumber - 1);
     if (!logical) {
       callback(undefined);
       return;
@@ -474,7 +528,7 @@ export class TermSession {
             end: { x: ec[1] + endWidth, y: ec[0] + 1 },
           },
           activate: (e) => {
-            if (e.button !== 0 || this.term.hasSelection()) return;
+            if (e.button !== 0 || this.term.hasSelection() || this.activeProfile) return;
             this.hooks.fileLinks.openFile(targetPath, targetLine);
           },
           hover: (e) => this.hoverFileLink(e, targetPath, targetLine),
@@ -503,8 +557,33 @@ export class TermSession {
     });
   }
 
+  private get activeProfile() {
+    return this.visible && !this.replaying && !this.disposed && this.state === "connected"
+      && this.term.buffer.active.type === "alternate" ? this.selection.profile : null;
+  }
+
+  private get hasInputFocus() {
+    return document.hasFocus() && document.activeElement === this.term.textarea;
+  }
+
+  private resetSelection() {
+    this.selection.reset();
+    this.copyKeyDown = false;
+    this.pendingPaste = null;
+  }
+
+  private delegateMenu(e: MouseEvent) {
+    return this.activeProfile?.appMenu && !e.shiftKey && !this.term.hasSelection()
+      && this.term.modes.mouseTrackingMode !== "none";
+  }
+
   private showMenu(e: MouseEvent) {
     e.preventDefault();
+    if (this.activeProfile) {
+      e.stopPropagation();
+      this.term.focus();
+      if (this.delegateMenu(e)) return;
+    }
     this.hooks.onContextMenu({ x: e.clientX, y: e.clientY, link: this.hoveredLink });
   }
 
@@ -527,19 +606,65 @@ export class TermSession {
     this.term.focus();
   }
 
-  /** Copy the selection to the system clipboard. */
+  get canCopy() {
+    return this.term.hasSelection() || (!!this.activeProfile && this.selection.canCopy);
+  }
+
+  private writeSelection(text: string) {
+    const profile = this.activeProfile;
+    void writeText(text).then(
+      () => { if (profile === this.activeProfile) this.hooks.notify("Copied selection"); },
+      () => { if (profile === this.activeProfile) this.hooks.notify("Could not copy selection"); },
+    );
+  }
+
+  /** A copy key must be ordered after mouse-up and other recent PTY input. */
   copy() {
-    const sel = this.term.getSelection();
-    if (sel) void writeText(sel).catch(() => {});
     this.term.focus();
+    const native = this.term.getSelection();
+    if (!this.activeProfile) {
+      if (native) void writeText(native).catch(() => {});
+      return;
+    }
+    const action = this.selection.copy(native);
+    if ("input" in action) this.onInput(action.input);
+    else if ("text" in action) this.writeSelection(action.text);
+    else this.hooks.notify(action.error);
   }
 
   /** Paste text from the system clipboard. */
   paste() {
-    void readText()
-      .then((t) => t && this.term.paste(t))
-      .catch(() => {});
     this.term.focus();
+    if (!this.activeProfile) {
+      const pty = this.ptyId;
+      void readText().then((text) => {
+        if (text && pty && this.ptyId === pty && !this.disposed && !this.activeProfile) this.term.paste(text);
+      }).catch(() => {});
+      return;
+    }
+    if (this.pendingPaste) {
+      this.pendingPaste.push(() => this.paste());
+      return;
+    }
+    // A later key (notably Copy or Save) must not overtake the clipboard read.
+    // Replacing the profile or PTY drops the queue, including the clipboard data.
+    const queued: Array<() => void> = [];
+    this.pendingPaste = queued;
+    this.term.clearSelection();
+    this.selection.invalidate();
+    void readText().catch(() => {
+      if (this.pendingPaste === queued) this.hooks.notify("Could not paste clipboard");
+    }).then((text) => {
+      if (this.pendingPaste !== queued) return;
+      // Let xterm parse a queued exit or buffer switch before delivering input.
+      this.term.write("", () => {
+        if (this.pendingPaste !== queued) return;
+        this.pendingPaste = null;
+        if (!this.ptyId || !this.visible || this.replaying || !this.hasInputFocus) return;
+        if (text) this.term.paste(text);
+        for (const send of queued) send();
+      });
+    });
   }
 
   get isSsh() {
@@ -633,6 +758,7 @@ export class TermSession {
   setVisible(visible: boolean) {
     if (this.visible === visible) return;
     this.visible = visible;
+    if (!visible) this.pendingPaste = null;
     if (visible) {
       this.enableWebgl();
       this.fitNow();
@@ -745,6 +871,7 @@ export class TermSession {
   }
 
   restoreHistory(text: string) {
+    this.resetSelection();
     this.replaying = true;
     this.term.write(text);
     // Don't stack dividers across restarts when nothing happened in between
@@ -753,8 +880,16 @@ export class TermSession {
     if (!tail.some((l) => l.includes(RESTORED_MARK))) {
       this.term.write("\r\n" + dim(`──────── ${RESTORED_MARK} ────────`) + "\r\n");
     }
-    this.term.write("", () => {
-      this.replaying = false;
+    this.drainOutput();
+  }
+
+  private drainOutput() {
+    // CAN aborts partial escapes. Leave a disconnected full-screen program's
+    // mouse, focus, paste and alternate-screen modes without clearing history.
+    const id = ++this.drainId;
+    this.replaying = true;
+    this.term.write("\x18\x1b[?47;1000;1004;1006;2004l\x1b[?25h\x1b[0m", () => {
+      if (id === this.drainId) this.replaying = false;
     });
   }
 
@@ -775,6 +910,8 @@ export class TermSession {
     this.setCmd(null);
 
     const gen = ++this.gen;
+    this.resetSelection();
+    if (gen > 1) this.drainOutput();
     const ptyId = `${this.id}-${gen}`;
     this.ptyId = ptyId;
     this.sentSize = "";
@@ -824,6 +961,7 @@ export class TermSession {
   private onExit(code: number) {
     if (this.disposed) return;
     this.ptyId = null;
+    this.resetSelection();
     this.programRunning = false;
     if (this.healthyTimer) clearTimeout(this.healthyTimer);
     const uptime = this.connectedAt ? Date.now() - this.connectedAt : 0;
@@ -856,6 +994,14 @@ export class TermSession {
   private onInput(d: string) {
     if (this.replaying) return;
     if (this.state === "connected" || this.state === "connecting") {
+      // Include IME, native paste and navigation, not just mapped shortcuts.
+      if (this.selection.profile?.editKeys && !this.selection.profile.copyKey && d !== "\x13" && !d.startsWith("\x1b[<")) {
+        this.selection.invalidate();
+      }
+      if (this.pendingPaste) {
+        this.pendingPaste.push(() => this.onInput(d));
+        return;
+      }
       if (d.includes("\r")) this.trackSubmit();
       if (this.ptyId) void api.ptyWrite(this.ptyId, d).catch(() => {});
     } else if (d === "\r") {
@@ -947,11 +1093,37 @@ export class TermSession {
   /** xterm's onBinary: one char per byte (e.g. legacy mouse reports >= 0x80). */
   private onBinary(d: string) {
     if (this.replaying || !this.ptyId || (this.state !== "connected" && this.state !== "connecting")) return;
+    if (this.pendingPaste) {
+      this.pendingPaste.push(() => this.onBinary(d));
+      return;
+    }
     const bytes = Array.from(d, (c) => c.charCodeAt(0) & 0xff);
     void api.ptyWriteBinary(this.ptyId, bytes).catch(() => {});
   }
 
+  /** Window capture must defer only shortcuts targeting this terminal's input. */
+  ownsShortcut(e: KeyboardEvent): boolean {
+    return e.target === this.term.textarea && !!this.activeProfile && this.selection.shortcut(e) !== null;
+  }
+
   private onKey(e: KeyboardEvent): boolean {
+    if (e.type === "keyup" || e.type === "keydown") this.copyKeyDown = false;
+    if (this.activeProfile) {
+      const action = this.selection.shortcut(e);
+      if (action !== null) {
+        e.preventDefault();
+        if (e.type !== "keydown") return false;
+        if (action === "copy") {
+          this.copyKeyDown = true;
+          if (!e.repeat) this.copy();
+        } else if (action === "paste") {
+          if (!e.repeat) this.paste();
+        } else if (action) {
+          this.term.input(action); // xterm clears any native selection on user input
+        }
+        return false;
+      }
+    }
     if (e.type === "keydown" && this.hooks.isAppShortcut(e)) return false;
     // Keys xterm.js doesn't distinguish: Shift+Enter, macOS ⌘/⌥ line editing.
     const seq = keySequence(e, {
@@ -962,8 +1134,11 @@ export class TermSession {
     if (seq !== null) {
       e.preventDefault(); // keep WebKit from moving the hidden textarea's caret
       if (seq) {
-        this.term.scrollToBottom();
-        this.onInput(seq);
+        if (this.activeProfile) this.term.input(seq);
+        else {
+          this.term.scrollToBottom();
+          this.onInput(seq);
+        }
       }
       return false;
     }
@@ -984,6 +1159,7 @@ export class TermSession {
 
   dispose() {
     this.disposed = true;
+    this.resetSelection();
     this.gen++;
     for (const t of [this.healthyTimer, this.resizeTimer, this.cmdTimer, this.promptTimer]) if (t) clearTimeout(t);
     if (this.ptyId) void api.ptyKill(this.ptyId).catch(() => {});

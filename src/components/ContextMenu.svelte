@@ -36,7 +36,7 @@
     }
     const s = app.sessions.get(menu.termId);
     const termHost = app.terms.find((t) => t.id === menu.termId)?.host ?? app.selected;
-    const hasSelection = s?.term.hasSelection() ?? false;
+    const hasSelection = s?.canCopy ?? false;
     const list: Entry[] = [];
     if (menu.link) {
       const link = menu.link;

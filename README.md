@@ -193,6 +193,14 @@ shell).
 
 Programs in the terminal (tmux, vim, …) can copy to your clipboard with OSC 52, and links open in your browser.
 
+**Full-screen editors.** In editors that announce the private OSC 777 selection protocol, such as `ji`,
+`⌘C` or `Ctrl+Shift+C` can copy the original text, including tabs and lines outside the viewport.
+Run `ji file` locally or over SSH; no environment forwarding is required. `Ctrl+C` still goes to the editor.
+With editing shortcuts enabled, `⌘A` selects all, `⌘S` saves, `⌘F` searches in the editor, and `⌘Z` / `⇧⌘Z`
+undo / redo. If the editor provides its own right-click menu, **Shift+right-click** opens sshy's menu instead.
+Exiting the editor restores sshy's usual shortcuts. In `ji`, `TERM_SELECTION=0 ji file` disables the extension;
+`TERM_SELECTION=1` also sends automatic selection snapshots into the terminal output and isn't needed by sshy.
+
 A tab can hold several terminals side by side: split it with the buttons at the right of the tab bar, drag a
 divider to resize, or drag another tab onto an edge of a pane to move it into the split.
 

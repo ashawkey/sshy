@@ -509,6 +509,7 @@ class AppState {
       onHealthy: () => this.hostHealthy(term.host),
       requestRetry: () => this.reconnectHost(term.host),
       isAppShortcut: (e) => matchShortcut(e) !== null,
+      notify: (message) => this.showToast(message),
       onContextMenu: (req) => {
         this.contextMenu = { termId: term.id, ...req };
       },

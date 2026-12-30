@@ -32,6 +32,8 @@ const extra: [string, unknown, unknown][] = [
   ["plain Enter → leave", keySequence(k("Enter"), shell), null],
   ["⌘← via keySequence → Ctrl-A", keySequence(k("ArrowLeft", { metaKey: true }), shell), "\x01"],
   ["OSC52 write decodes", osc52Text("c;" + btoa("hello")), "hello"],
+  ["OSC52 preserves a selected BOM", osc52Text("c;77u/5LitCQo="), "\ufeff中\t\n"],
+  ["OSC52 invalid UTF-8 ignored", osc52Text("c;/w=="), null],
   ["OSC52 read request ignored", osc52Text("c;?"), null],
   ["OSC52 garbage ignored", osc52Text("c;%%%"), null],
   ["safeWebUrl https", safeWebUrl("https://example.com/docs?a=1#h"), "https://example.com/docs?a=1#h"],

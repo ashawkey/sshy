@@ -31,6 +31,7 @@ src/                        Svelte 5 frontend
   lib/layout.ts             split trees of a tab (panes, geometry, drop zones) and session restore
   lib/terminal.ts           TermSession: one xterm + its pty, keys, resize, history, titles
   lib/keys.ts               key translation (macOS line editing, Shift+Enter), OSC 52, WebKit IME guard
+  lib/terminalSelection.ts  optional OSC 777 selection profile, copy precedence and fixed shortcuts
   lib/command.ts            ssh tab titles: command / prompt / cwd heuristics
   lib/order.ts              sidebar reordering helpers
   lib/theme.ts              system/light/dark choice and change notifications
@@ -228,6 +229,13 @@ tabs or re-splitting never re-creates a terminal. Only visible terminals hold a 
 - copy/paste on Windows/Linux is Ctrl+Shift+C/V (macOS keeps ⌘C/V). Right-click on all platforms opens the
   liquid-glass `ContextMenu` (`Copy`, `Paste`, `Find`, `Split Right`, `Split Down`, `Clear`, plus `Open Link`
   / `Copy Link` on hovered links) instead of macOS's browser/editing webview menu or raw OS popups;
+- exception: live alternate-screen apps may announce `OSC 777;selection;begin[;edit-keys] BEL`.
+  `app-menu` delegates right-click when mouse reporting is active (Shift overrides). `copy-key` sends
+  CSI-u Ctrl+Shift+C (`ESC [ 99;6u`) through the same PTY input path as mouse-up, expecting OSC 52.
+  A native selection takes precedence. Without `copy-key`, optional `set;<base64>` snapshots (UTF-8,
+  ≤1 MiB), `clear` and `large` only affect the next explicit copy. Each `begin` replaces the profile;
+  reset on `end`, buffer switch or PTY teardown. Never activate from scrollback or infer capabilities
+  from a program name. `App.svelte` lets the target terminal handle declared shortcuts before app shortcuts;
 - OSC 52 writes go to the clipboard plugin (read requests are ignored); `onBinary` goes out through
   `pty_write_binary` as raw bytes;
 - `keySequence` (`lib/keys.ts`) handles keys xterm.js drops or encodes unhelpfully. Shift+Enter sends LF.
@@ -359,6 +367,7 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `split=1` | `t1` and `t2` are panes of one tab |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
 | `test=keys` / `ime` / `links` / `menu` / `drag` / `title` / `input` / `zoom` / `split` / `files` | scripted checks that append JSON results to the DOM |
+| `test=selection` | OSC 777, clipboard ordering and reconnect checks (`#selectiontest`); keep the page focused, or enable CDP `Emulation.setFocusEmulationEnabled` in headless Chrome |
 | `report=<ms>` | dump host reconnect state, spawn timings, `app.problems` and app-icon calls after that time |
 | `files=1` | open the file panel (mock tree under `/home/dev/projects/diffusion`) |
 | `open=<name>` [`&tab=changes`/`history`] | open that file of the mock tree in the viewer |

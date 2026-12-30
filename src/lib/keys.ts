@@ -77,7 +77,7 @@ export function osc52Text(data: string): string | null {
   if (payload === "?" || payload === "") return null;
   try {
     const bytes = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return null;
   }
