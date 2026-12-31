@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { app, LOCAL } from "../lib/app.svelte";
+  import { LOCAL } from "../lib/app.svelte";
   import type { HostFiles } from "../lib/files.svelte";
   import { rangeRuns } from "../lib/fuzzy";
   import { fileIcon } from "../lib/filetype";
@@ -13,42 +13,24 @@
   let collapsed = $state<Set<string>>(new Set());
   // The parent re-creates this view per host, so initial values are enough.
   // svelte-ignore state_referenced_locally
-  const init = f.search;
+  const owner = f;
+  const init = owner.search;
   let include = $state(init.include.join(", "));
   let exclude = $state(init.exclude.join(", "));
   let showFilters = $state(init.include.length > 0 || init.exclude.length > 0);
-  let timer: ReturnType<typeof setTimeout> | null = null;
 
-  function schedule() {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void f.runSearch();
-    }, 350);
-  }
-
-  function runNow() {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    void f.runSearch();
-  }
-
-  onDestroy(() => {
-    if (timer) clearTimeout(timer);
-  });
+  onDestroy(() => owner.leaveSearch());
 
   function setOpt(k: "regex" | "caseSensitive" | "word") {
     f.search[k] = !f.search[k];
-    schedule();
+    f.scheduleSearch();
   }
 
   function setGlobs() {
     const split = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
     f.search.include = split(include);
     f.search.exclude = split(exclude);
-    schedule();
+    f.scheduleSearch();
   }
 
   function toggle(path: string) {
@@ -60,7 +42,8 @@
 
   const r = $derived(f.searchResult);
   const reasonText = $derived(
-    r?.reason === "limit" ? "Too many results; showing the first ones" : r?.reason === "timeout" ? "Search timed out; results are partial" : null,
+    r?.reason === "limit" ? "Too many results; showing the first ones"
+      : r?.reason === "timeout" ? "Search timed out; results are partial" : r?.warning,
   );
 </script>
 
@@ -70,9 +53,12 @@
     <input
       placeholder="Search in {f.root ? baseName(f.root) : 'folder'}"
       spellcheck="false"
-      bind:value={f.search.query}
-      oninput={schedule}
-      onkeydown={(e) => e.key === "Enter" && runNow()}
+      value={f.search.query}
+      oninput={(e) => {
+        f.search.query = e.currentTarget.value;
+        f.scheduleSearch();
+      }}
+      onkeydown={(e) => e.key === "Enter" && void f.runSearch()}
     />
     <button class="opt" class:on={f.search.caseSensitive} title="Match case" onclick={() => setOpt("caseSensitive")}>Aa</button>
     <button class="opt" class:on={f.search.word} title="Whole word" onclick={() => setOpt("word")}><u>ab</u></button>
@@ -100,12 +86,12 @@
     </div>
     {#if reasonText}<div class="note warn">{reasonText}</div>{/if}
     {#each r.files as file (file.path)}
-      {@const name = baseName(file.rel)}
+      {@const name = baseName(file.path)}
       <button class="file" onclick={() => toggle(file.path)} title={file.rel}>
         <Icon name={collapsed.has(file.path) ? "chevronRight" : "chevronDown"} size={11} />
         <Icon name={fileIcon(name, false)} size={13} />
         <span class="fname">{name}</span>
-        <span class="fdir">{file.rel.slice(0, file.rel.length - name.length).replace(/\/$/, "")}</span>
+        <span class="fdir">{file.rel.slice(0, Math.max(0, file.rel.length - name.length - 1))}</span>
         <span class="count">{file.matches.length}{file.matches.length >= 50 ? "+" : ""}</span>
       </button>
       {#if !collapsed.has(file.path)}

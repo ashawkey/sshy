@@ -15,6 +15,7 @@
     joinPath,
     parentPath,
     pathCrumbs,
+    relativeTo,
     resolveWorkdir,
     splitDisplayPath,
     tildePath,
@@ -52,9 +53,15 @@
   });
 
   type Row =
-    | { kind: "entry"; entry: FileEntry; depth: number }
+    | { kind: "entry"; entry: FileEntry; depth: number; index: number }
     | { kind: "note"; depth: number; dir: string; text: string; error?: boolean; key: string }
     | { kind: "mkdir"; depth: number; dir: string };
+
+  // Expose only the reveal chain, without changing the hidden-files preference.
+  const revealed = $derived.by(() => {
+    const target = app.files.revealTarget;
+    return target?.host === host && f.selection.has(target.path) ? target.path : null;
+  });
 
   const rows = $derived.by<Row[]>(() => {
     const out: Row[] = [];
@@ -63,6 +70,7 @@
     const hidden = app.files.showHidden;
     const sort = app.files.sort;
     const mk = app.files.mkdir;
+    let index = 0;
     const walk = (dir: string, depth: number) => {
       if (mk && mk.host === host && mk.dir === dir) out.push({ kind: "mkdir", depth, dir });
       const st = f.listings[dir];
@@ -75,12 +83,13 @@
         if (st.loading) out.push({ kind: "note", depth, dir, text: "Loading…", key: `ld:${dir}` });
         return;
       }
-      const entries = sortEntries(st.listing.entries, sort).filter((e) => hidden || !e.hidden);
-      if (!entries.length && depth > 0) out.push({ kind: "note", depth, dir, text: "Empty folder", key: `em:${dir}` });
-      for (const e of entries) {
-        out.push({ kind: "entry", entry: e, depth });
+      const start = index;
+      for (const e of sortEntries(st.listing.entries, sort)) {
+        if (!hidden && e.hidden && (!revealed || relativeTo(e.path, revealed) === null)) continue;
+        out.push({ kind: "entry", entry: e, depth, index: index++ });
         if (e.dir && f.openDirs.has(e.path)) walk(e.path, depth + 1);
       }
+      if (index === start && depth > 0) out.push({ kind: "note", depth, dir, text: "Empty folder", key: `em:${dir}` });
       if (st.listing.truncated) out.push({ kind: "note", depth, dir, text: "Showing the first 2000 entries", key: `tr:${dir}` });
     };
     walk(root, 0);
@@ -89,6 +98,14 @@
 
   const entryRows = $derived(rows.filter((r): r is Extract<Row, { kind: "entry" }> => r.kind === "entry"));
   const order = $derived(entryRows.map((r) => r.entry.path));
+  const visible = $derived(new Set(order));
+  // Keep the count, range anchor and context menu in sync after collapsing or filtering.
+  $effect(() => {
+    if (f.view !== "files" || f.query.trim() || (!f.selection.size && !f.anchor)) return;
+    const selected = [...f.selection].filter((p) => visible.has(p));
+    if (selected.length !== f.selection.size) f.selection = new Set(selected);
+    if (f.anchor && !visible.has(f.anchor)) f.anchor = null;
+  });
   const rootListing = $derived(f.root ? f.listings[f.root]?.listing ?? null : null);
   const rootParent = $derived(rootListing?.parent ?? (f.root ? parentPath(f.root) : null));
   // Under home the trail starts at "~". Fall back to path-derived crumbs while loading or on error so navigation stays available.
@@ -121,18 +138,17 @@
     return {
       action,
       items,
-      parts: splitDisplayPath(label),
+      parts: splitDisplayPath(label, isWindowsPath(dropDir)),
       full: tildePath(dropDir, f.home),
     };
   });
 
   // Mod+P focuses the find box.
   $effect(() => {
-    if (!app.files.focusFind) return;
-    void tick().then(() => {
-      findEl?.focus();
-      findEl?.select();
-    });
+    if (!app.files.focusFind || !findEl) return;
+    app.files.focusFind = 0;
+    findEl.focus();
+    findEl.select();
   });
 
   // Scroll the target row into view after Reveal in Files.
@@ -142,6 +158,7 @@
     if (!rt || rt.host !== host || rt.seq === seenReveal) return;
     seenReveal = rt.seq;
     void tick().then(() => {
+      if (rt.path === f.root && listEl) listEl.scrollTop = 0;
       const el = listEl?.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(rt.path)}"]`);
       el?.scrollIntoView({ block: "nearest" });
     });
@@ -153,7 +170,7 @@
     const ru = recentUpload;
     if (!ru || ru.seq === seenUpload) return;
     seenUpload = ru.seq;
-    const first = [...ru.paths][0] ?? ru.dir;
+    const first = ru.paths.values().next().value ?? ru.dir;
     void tick().then(() => {
       const el = listEl?.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(first)}"]`);
       el?.scrollIntoView({ block: "nearest" });
@@ -194,8 +211,9 @@
     }
     const targetHost = host;
     const targetF = f;
+    const windows = host === LOCAL && app.platform === "windows";
     const target =
-      raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\") || raw.startsWith("/") || isWindowsPath(raw)
+      raw === "~" || raw.startsWith("~/") || raw.startsWith("/") || (windows && (raw.startsWith("~\\") || isWindowsPath(raw)))
         ? raw
         : targetF.root
           ? joinPath(targetF.root, raw)
@@ -295,8 +313,10 @@
 
   function onFindKey(e: KeyboardEvent) {
     if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
       f.setQuery("");
-      if (app.focused) app.sessions.get(app.focused)?.focus();
+      app.restoreFocus();
     } else if (e.key === "Enter" && f.hits[0]) {
       openHit(f.hits[0].path);
     } else if (e.key === "ArrowDown") {
@@ -587,7 +607,6 @@
             {#if r.kind === "entry"}
               {@const e = r.entry}
               {@const mark = f.gitMark(e.path)}
-              {@const idx = entryRows.indexOf(r)}
               {@const rowDropDir = e.dir ? e.path : (parentPath(e.path) ?? f.root ?? "")}
               {@const isDropFolder = e.dir && dropDir === e.path}
               {@const isDropChild = !e.dir && dropDir !== null && dropDir !== f.root && rowDropDir === dropDir}
@@ -609,7 +628,7 @@
                 title={`${e.name}${e.symlink ? " (link)" : ""}${e.dir ? "" : `\n${formatSize(e.size)}`}${e.mtime ? ` · ${formatTime(e.mtime)}` : ""}`}
                 onclick={(ev) => clickEntry(ev, e)}
                 oncontextmenu={(ev) => menuFor(ev, e)}
-                onkeydown={(ev) => onRowKey(ev, e, idx, r.depth)}
+                onkeydown={(ev) => onRowKey(ev, e, r.index, r.depth)}
                 ondblclick={() => e.dir && void f.setRoot(e.path)}
               >
                 <span class="chev">

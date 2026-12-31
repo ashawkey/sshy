@@ -3,8 +3,8 @@
 //! backoff whenever it exits, and force-restarted after system wake.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -66,9 +66,16 @@ pub struct TunnelStatus {
     pub since: Option<u64>,
     pub retry_at: Option<u64>,
     pub restarts: u32,
+    pub revision: u64,
 }
 
 impl TunnelStatus {
+    fn next_revision() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn stopped(id: &str) -> Self {
         Self {
             id: id.to_string(),
@@ -78,6 +85,7 @@ impl TunnelStatus {
             since: None,
             retry_at: None,
             restarts: 0,
+            revision: Self::next_revision(),
         }
     }
 }
@@ -90,33 +98,29 @@ pub struct TunnelsSnapshot {
 
 struct Runtime {
     generation: u64,
-    child: Option<Child>,
-    kick: bool,
+    child: Option<ManagedChild>,
+    failures: usize,
     status: TunnelStatus,
     logs: VecDeque<String>,
-    /// Incremented per spawned process; stderr readers tag lines with it.
-    run: u64,
-    /// Last stderr line of the current run (the most useful failure reason).
+    log_bytes: usize,
     last_err: Option<String>,
 }
 
 struct State {
     defs: Vec<TunnelDef>,
     rt: HashMap<String, Runtime>,
+    shutdown: bool,
+    load_error: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct TunnelManager {
     state: Arc<Mutex<State>>,
-    app: AppHandle,
+    // Lock before State. Serializes mutations, including spawn through child
+    // registration and removal through reap; never held during IPC or probes.
+    lifecycle: Arc<Mutex<()>>,
+    app: Option<AppHandle>,
     path: PathBuf,
-    /// pid + command line of every spawned child, so that orphans left by a
-    /// crash / force-quit can be cleaned up on the next launch.
-    pids: Arc<Mutex<HashMap<String, PidEntry>>>,
-    /// Windows: a Job Object with KILL_ON_JOB_CLOSE so tunnel processes never
-    /// outlive sshy even after a crash or force-quit.
-    #[cfg(windows)]
-    job: Arc<Option<win_job::JobObject>>,
 }
 
 #[cfg(windows)]
@@ -179,16 +183,22 @@ mod win_job {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
+    // std::process exposes the process handle but closes the primary thread
+    // handle. Resume the suspended process only after job assignment succeeds.
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process: Handle) -> i32;
+    }
+
     pub struct JobObject(Handle);
     unsafe impl Send for JobObject {}
-    unsafe impl Sync for JobObject {}
 
     impl JobObject {
-        pub fn new() -> Option<Self> {
+        pub fn new() -> std::io::Result<Self> {
             unsafe {
                 let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if h.is_null() {
-                    return None;
+                    return Err(std::io::Error::last_os_error());
                 }
                 let mut info = JobObjectExtendedLimitInformation::default();
                 info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -199,17 +209,26 @@ mod win_job {
                     std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
                 );
                 if ok == 0 {
+                    let err = std::io::Error::last_os_error();
                     CloseHandle(h);
-                    return None;
+                    return Err(err);
                 }
-                Some(Self(h))
+                Ok(Self(h))
             }
         }
 
-        pub fn assign(&self, child: &Child) {
+        pub fn assign_and_resume(&self, child: &Child) -> std::io::Result<()> {
             unsafe {
-                AssignProcessToJobObject(self.0, child.as_raw_handle());
+                let process = child.as_raw_handle();
+                if AssignProcessToJobObject(self.0, process) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let status = NtResumeProcess(process);
+                if status < 0 {
+                    return Err(std::io::Error::other(format!("NtResumeProcess: {status:#x}")));
+                }
             }
+            Ok(())
         }
     }
 
@@ -225,45 +244,117 @@ mod win_job {
 /// Call `f` with each non-empty line of a child's output until EOF. Bytes are
 /// decoded lossily: stopping at invalid UTF-8 would close the pipe, and the
 /// child's next write would kill it with SIGPIPE.
-fn for_each_line(stream: impl std::io::Read, mut f: impl FnMut(String)) {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::new();
+fn for_each_line(mut stream: impl Read, mut f: impl FnMut(String)) {
+    let mut buf = [0; 8192];
+    let mut line = Vec::new();
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf);
-                let line = line.trim_end();
-                if !line.is_empty() {
-                    f(line.to_string());
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        // Drain overlong lines without retaining the discarded suffix.
+        for &b in if n == 0 { b"\n" } else { &buf[..n] } {
+            if matches!(b, b'\n' | b'\r') {
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end();
+                if !text.is_empty() {
+                    f(bounded(text, MAX_LINE_BYTES));
                 }
+                line.clear();
+            } else if line.len() < MAX_LINE_BYTES {
+                line.push(b);
             }
         }
-    }
-}
-
-/// Read the saved definitions. A file that doesn't parse (truncated, or from a
-/// newer version) is moved to `tunnels.json.bad` rather than being replaced
-/// by the next save, so its definitions can still be recovered.
-fn load_defs(path: &Path) -> Vec<TunnelDef> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    match serde_json::from_str(&text) {
-        Ok(defs) => defs,
-        Err(e) => {
-            eprintln!("sshy: {} is unreadable ({e}); moved to .bad", path.display());
-            let _ = std::fs::rename(path, path.with_extension("json.bad"));
-            Vec::new()
+        if n == 0 {
+            return;
         }
     }
 }
 
+fn bounded(text: &str, limit: usize) -> String {
+    text[..text.floor_char_boundary(limit)].to_string()
+}
+
+fn normalize_def(d: &mut TunnelDef) {
+    d.host = d.host.trim().to_string();
+    if d.kind == TunnelKind::Custom {
+        d.bind = None;
+    } else {
+        d.command = None;
+    }
+    if matches!(d.kind, TunnelKind::Custom | TunnelKind::Dynamic) {
+        d.target_host = None;
+        d.target_port = None;
+    }
+}
+
+/// Only a missing file or a successfully preserved backup permits a fresh start.
+fn load_defs(path: &Path) -> io::Result<Vec<TunnelDef>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice::<Vec<TunnelDef>>(&bytes) {
+        Ok(mut defs) => {
+            for d in &mut defs {
+                normalize_def(d);
+            }
+            Ok(defs)
+        }
+        Err(e) => {
+            let mut backup = path.with_extension("json.bad");
+            if backup.try_exists()? {
+                backup = path.with_extension(format!("json.{}.bad", new_id()));
+            }
+            std::fs::rename(path, &backup)?;
+            eprintln!("sshy: {} is unreadable ({e}); moved to {}", path.display(), backup.display());
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", new_id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PidEntry {
     pid: u32,
     cmd: String,
+    #[serde(default)]
+    started: Option<String>,
+}
+
+#[cfg(unix)]
+fn process_start(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc field 22 (start ticks); comm may itself contain spaces or ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        Some(stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
 }
 
 /// Kill processes from a previous run that are still alive and still running
@@ -271,56 +362,132 @@ struct PidEntry {
 #[cfg(unix)]
 fn kill_orphans(entries: &HashMap<String, PidEntry>) {
     for e in entries.values() {
+        if e.pid <= 1 || e.pid > i32::MAX as u32 || e.cmd.is_empty() {
+            continue;
+        }
         let out = Command::new("ps")
-            .args(["-o", "command=", "-p", &e.pid.to_string()])
+            .args(["-ww", "-o", "command=", "-p", &e.pid.to_string()])
             .output();
         let Ok(out) = out else { continue };
-        if String::from_utf8_lossy(&out.stdout).trim() == e.cmd {
-            unsafe {
-                // Children lead their own process group (see `supervise`).
-                libc::kill(-(e.pid as i32), libc::SIGTERM);
-                libc::kill(e.pid as i32, libc::SIGTERM);
-            }
+        let pid = e.pid as i32;
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == e.cmd
+            && (e.started.is_none() || process_start(e.pid) == e.started)
+            && unsafe { libc::getpgid(pid) } == pid
+        {
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
         }
     }
 }
 
-#[cfg(not(unix))]
-fn kill_orphans(_entries: &HashMap<String, PidEntry>) {}
-
-/// Stop a child and whatever it started (e.g. `npm run dev` → node): on Unix
-/// each child leads its own process group, which gets SIGTERM first with a
-/// brief grace period before SIGKILL. Must be called without holding `State`.
-fn kill_child(c: &mut Child) {
+struct ManagedChild {
+    child: Child,
     #[cfg(unix)]
-    {
-        let pgid = -(c.id() as i32);
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while Instant::now() < deadline {
-            match c.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => break,
+    entry: PidEntry,
+    #[cfg(windows)]
+    job: win_job::JobObject,
+}
+
+impl ManagedChild {
+    fn spawn(program: &str, args: &[String]) -> io::Result<Self> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
             }
+            let child = cmd.spawn()?;
+            let pid = child.id();
+            let entry = PidEntry {
+                pid,
+                cmd: std::iter::once(program).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" "),
+                started: process_start(pid),
+            };
+            Ok(Self { child, entry })
         }
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let job = win_job::JobObject::new()?;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            let mut child = cmd.spawn()?;
+            if let Err(e) = job.assign_and_resume(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+            Ok(Self { child, job })
         }
     }
-    let _ = c.kill();
-    let _ = c.wait();
+
+    fn exited(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        unsafe {
+            // Don't reap yet: the leader pins the group ID through group cleanup.
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.si_pid() != 0)
+        }
+        #[cfg(windows)]
+        {
+            self.child.try_wait().map(|s| s.is_some())
+        }
+    }
+}
+
+/// Stop an entire batch (wake, dependency chain, shutdown) with a shared grace
+/// period. Always signal the group before reaping, even on natural leader exit.
+fn terminate(children: Vec<ManagedChild>) -> Option<io::Result<std::process::ExitStatus>> {
+    #[cfg(unix)]
+    let children = {
+        let mut children = children;
+        for c in &children {
+            unsafe { libc::kill(-(c.child.id() as i32), libc::SIGTERM) };
+        }
+        // Give workers a chance to handle TERM even on natural leader exit.
+        // Extend the grace period while a leader is still doing cleanup, but
+        // don't stall every other tunnel for 600 ms per short-lived command.
+        let deadline = Instant::now() + Duration::from_millis(600);
+        if !children.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+            while Instant::now() < deadline && children.iter_mut().any(|c| matches!(c.exited(), Ok(false))) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        children
+    };
+    // The caller puts the failed leader first when its exit code is needed.
+    let mut first = None;
+    for mut c in children {
+        #[cfg(unix)]
+        unsafe { libc::kill(-(c.child.id() as i32), libc::SIGKILL) };
+        #[cfg(windows)]
+        drop(c.job); // KILL_ON_JOB_CLOSE includes descendants of an exited wrapper.
+        let _ = c.child.kill();
+        let status = c.child.wait();
+        if first.is_none() {
+            first = Some(status);
+        }
+    }
+    first
 }
 
 /// Delays before the automatic retries (seconds); after the last one fails the
 /// tunnel goes to `error` and waits for the user (or a wake-up).
 const BACKOFF: [u64; 3] = [1, 5, 10];
 const MAX_LOG_LINES: usize = 200;
-/// Exit reason when a tunnel is restarted on purpose (system wake-up, or the
-/// tunnel it depends on went down); restarts immediately.
-const RESTARTED: &str = "restarted (system wake-up or its dependency reconnected)";
+const MAX_LINE_BYTES: usize = 4096;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_ERROR_BYTES: usize = 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -447,22 +614,29 @@ fn normalize_ssh(args: Vec<String>) -> Vec<String> {
     inject
 }
 
+fn forward_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 fn spec(bind: &Option<String>, rest: String) -> String {
     match bind.as_deref().map(str::trim) {
-        Some(b) if !b.is_empty() => format!("{b}:{rest}"),
+        Some(b) if !b.is_empty() => format!("{}:{rest}", forward_host(b)),
         _ => rest,
     }
 }
 
 pub fn build_command(def: &TunnelDef) -> Result<(String, Vec<String>), String> {
     let need = |v: Option<u16>, what: &str| v.ok_or_else(|| format!("{what} is required"));
-    let target_host = def
-        .target_host
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("localhost")
-        .to_string();
+    if def.listen_port == Some(0) {
+        return Err("listen port must be positive".into());
+    }
+    let target_host = forward_host(
+        def.target_host.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("localhost"),
+    );
     let host = def.host.trim().to_string();
     if host.is_empty() && def.kind != TunnelKind::Custom {
         return Err("host is required".into());
@@ -472,6 +646,9 @@ pub fn build_command(def: &TunnelDef) -> Result<(String, Vec<String>), String> {
         TunnelKind::Local | TunnelKind::Remote => {
             let lp = need(def.listen_port, "listen port")?;
             let tp = need(def.target_port, "target port")?;
+            if tp == 0 {
+                return Err("target port must be positive".into());
+            }
             let flag = if def.kind == TunnelKind::Local { "-L" } else { "-R" };
             (
                 "ssh".into(),
@@ -559,19 +736,26 @@ fn check_dependency(defs: &[TunnelDef], def: &TunnelDef) -> Result<(), String> {
     Ok(())
 }
 
-/// Local address to probe to decide that a tunnel is up.
-fn probe_addr(def: &TunnelDef) -> Option<SocketAddr> {
-    let port = def.listen_port?;
+/// None means there is intentionally no probe. DNS failures must never
+/// fall back to declaring the process ready after three seconds.
+fn probe_addrs(def: &TunnelDef) -> io::Result<Option<Vec<SocketAddr>>> {
+    let Some(port) = def.listen_port else { return Ok(None) };
     if def.kind == TunnelKind::Remote {
-        return None;
+        return Ok(None);
     }
-    let host = match def.bind.as_deref().map(str::trim) {
-        Some("") | None | Some("*") | Some("0.0.0.0") | Some("localhost") => "127.0.0.1",
-        Some("::") => "::1",
-        Some(b) => b,
+    let bind = if def.kind == TunnelKind::Custom { "" } else { def.bind.as_deref().unwrap_or("") };
+    let host = match bind.trim().trim_matches(['[', ']']) {
+        "" | "*" | "localhost" => {
+            return Ok(Some(vec![
+                ([127, 0, 0, 1], port).into(),
+                (std::net::Ipv6Addr::LOCALHOST, port).into(),
+            ]));
+        }
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        b => b,
     };
-    let host = host.trim_matches(['[', ']']);
-    (host, port).to_socket_addrs().ok()?.next()
+    Ok(Some((host, port).to_socket_addrs()?.collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -580,92 +764,90 @@ fn probe_addr(def: &TunnelDef) -> Option<SocketAddr> {
 
 impl TunnelManager {
     pub fn new(app: AppHandle, path: PathBuf) -> Self {
-        let defs = load_defs(&path);
-        let mut rt = HashMap::new();
-        for d in &defs {
-            rt.insert(d.id.clone(), Runtime::new(&d.id));
-        }
-        let pid_path = path.with_file_name("tunnel-pids.json");
-        if let Some(old) = std::fs::read_to_string(&pid_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, PidEntry>>(&s).ok())
+        Self::load(Some(app), path)
+    }
+
+    fn load(app: Option<AppHandle>, path: PathBuf) -> Self {
+        let (defs, load_error) = match load_defs(&path) {
+            Ok(defs) => (defs, None),
+            Err(e) => {
+                let msg = format!("Cannot read {}: {e}", path.display());
+                eprintln!("sshy: {msg}");
+                (Vec::new(), Some(msg))
+            }
+        };
+        let rt = defs.iter().map(|d| (d.id.clone(), Runtime::new(&d.id))).collect();
+        #[cfg(unix)]
         {
-            kill_orphans(&old);
-            let _ = std::fs::remove_file(&pid_path);
+            let pid_path = path.with_file_name("tunnel-pids.json");
+            if let Some(old) = std::fs::read(&pid_path).ok().and_then(|s| serde_json::from_slice(&s).ok()) {
+                kill_orphans(&old);
+                let _ = std::fs::remove_file(pid_path);
+            }
         }
         Self {
-            state: Arc::new(Mutex::new(State { defs, rt })),
+            state: Arc::new(Mutex::new(State { defs, rt, shutdown: false, load_error })),
+            lifecycle: Arc::new(Mutex::new(())),
             app,
             path,
-            pids: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(windows)]
-            job: Arc::new(win_job::JobObject::new()),
         }
     }
 
-    fn record_pid(&self, id: &str, pid: u32, cmd: String) {
-        let mut pids = self.pids.lock().unwrap();
-        pids.insert(id.to_string(), PidEntry { pid, cmd });
-        if let Ok(json) = serde_json::to_string(&*pids) {
-            let _ = std::fs::write(self.path.with_file_name("tunnel-pids.json"), json);
-        }
-    }
-
-    /// Start every tunnel that was enabled when the app last ran.
-    pub fn start_enabled(&self) {
-        let ids: Vec<String> = {
-            let st = self.state.lock().unwrap();
-            st.defs.iter().filter(|d| d.enabled).map(|d| d.id.clone()).collect()
-        };
-        for id in ids {
-            self.start(&id);
-        }
-    }
-
-    fn save(&self, st: &State) {
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&st.defs) {
-            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = self.path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-            if std::fs::write(&tmp, json).is_ok() {
-                if std::fs::rename(&tmp, &self.path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
+    // Derived from owned children, never a second independently mutable registry.
+    fn save_pids(&self) {
+        #[cfg(unix)]
+        {
+            let entries: HashMap<_, _> = self.state.lock().unwrap().rt.iter()
+                .filter_map(|(id, r)| Some((id.clone(), r.child.as_ref()?.entry.clone())))
+                .collect();
+            let path = self.path.with_file_name("tunnel-pids.json");
+            let result = if entries.is_empty() {
+                std::fs::remove_file(path)
+            } else {
+                save_json(&path, &entries)
+            };
+            if let Err(e) = result {
+                if e.kind() != io::ErrorKind::NotFound || !entries.is_empty() {
+                    eprintln!("sshy: cannot update tunnel PID registry: {e}");
                 }
             }
         }
     }
 
     fn emit(&self, status: &TunnelStatus) {
-        let _ = self.app.emit("tunnel-status", status);
-        if let Some(tray) = self.app.tray_by_id("main") {
-            let (running, enabled) = {
-                let st = self.state.lock().unwrap();
-                let enabled = st.defs.iter().filter(|d| d.enabled).count();
-                let running = st
-                    .defs
-                    .iter()
-                    .filter(|d| {
-                        d.enabled
-                            && st
-                                .rt
-                                .get(&d.id)
-                                .is_some_and(|r| r.status.state == "running")
-                    })
-                    .count();
-                (running, enabled)
-            };
-            let tip = if enabled == 0 {
-                "sshy".to_string()
-            } else if running == enabled {
-                format!("sshy — {running} tunnel{} running", if running == 1 { "" } else { "s" })
-            } else {
-                format!("sshy — {running}/{enabled} tunnels running")
-            };
-            let _ = tray.set_tooltip(Some(tip));
-        }
+        let Some(app) = &self.app else { return };
+        let _ = app.emit("tunnel-status", status);
+        // Compute on the main thread, so late emissions can't install stale counts.
+        let state = self.state.clone();
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(tray) = handle.tray_by_id("main") {
+                let (running, enabled) = {
+                    let st = state.lock().unwrap();
+                    let enabled = st.defs.iter().filter(|d| d.enabled).count();
+                    let running = st
+                        .defs
+                        .iter()
+                        .filter(|d| {
+                            d.enabled
+                                && st
+                                    .rt
+                                    .get(&d.id)
+                                    .is_some_and(|r| r.status.state == "running")
+                        })
+                        .count();
+                    (running, enabled)
+                };
+                let tip = if enabled == 0 {
+                    "sshy".to_string()
+                } else if running == enabled {
+                    format!("sshy — {running} tunnel{} running", if running == 1 { "" } else { "s" })
+                } else {
+                    format!("sshy — {running}/{enabled} tunnels running")
+                };
+                let _ = tray.set_tooltip(Some(tip));
+            }
+        });
     }
 
     pub fn snapshot(&self) -> TunnelsSnapshot {
@@ -694,16 +876,13 @@ impl TunnelManager {
     }
 
     pub fn upsert(&self, mut def: TunnelDef) -> Result<TunnelDef, String> {
+        normalize_def(&mut def);
         build_command(&def)?; // validate
         if def.id.is_empty() {
             def.id = new_id();
         }
         if def.after.as_deref().is_some_and(str::is_empty) {
             def.after = None;
-        }
-        {
-            let st = self.state.lock().unwrap();
-            check_dependency(&st.defs, &def)?;
         }
         if def.name.trim().is_empty() {
             def.name = match def.kind {
@@ -718,471 +897,389 @@ impl TunnelManager {
                     .unwrap_or_else(|| "command".into()),
             };
         }
-        let restart;
-        {
-            let mut st = self.state.lock().unwrap();
-            if let Some(existing) = st.defs.iter_mut().find(|d| d.id == def.id) {
+        self.mutate(&def.id, |defs| {
+            check_dependency(defs, &def)?;
+            if let Some(existing) = defs.iter_mut().find(|d| d.id == def.id) {
                 *existing = def.clone();
             } else {
-                st.defs.push(def.clone());
+                defs.push(def.clone());
             }
-            st.rt
-                .entry(def.id.clone())
-                .or_insert_with(|| Runtime::new(&def.id));
-            restart = def.enabled;
-            self.save(&st);
-        }
-        if restart {
-            self.start(&def.id);
-        } else {
-            self.stop_runtime(&def.id);
-        }
+            Ok(())
+        })?;
         Ok(def)
     }
 
-    pub fn delete(&self, id: &str) {
-        self.stop_runtime(id);
-        let mut st = self.state.lock().unwrap();
-        st.defs.retain(|d| d.id != id);
-        for d in st.defs.iter_mut() {
-            if d.after.as_deref() == Some(id) {
-                d.after = None;
-            }
-        }
-        st.rt.remove(id);
-        self.save(&st);
-    }
-
-    pub fn set_enabled(&self, id: &str, enabled: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            if let Some(d) = st.defs.iter_mut().find(|d| d.id == id) {
-                d.enabled = enabled;
-            }
-            self.save(&st);
-        }
-        if enabled {
-            self.start(id);
-        } else {
-            self.stop_runtime(id);
-        }
-    }
-
-    /// Force-restart a running tunnel (or start it if it isn't running).
-    pub fn restart(&self, id: &str) {
-        let enabled = {
-            let st = self.state.lock().unwrap();
-            st.defs.iter().any(|d| d.id == id && d.enabled)
-        };
-        if enabled {
-            self.start(id);
-        }
-    }
-
-    /// Called after the system wakes up: existing TCP connections are most
-    /// likely dead, so kill and restart every active tunnel immediately, and
-    /// give the ones that had given up another round.
-    pub fn on_resume(&self) {
-        let failed: Vec<String> = {
-            let mut guard = self.state.lock().unwrap();
-            let st = &mut *guard;
-            let mut failed = Vec::new();
-            for d in st.defs.iter().filter(|d| uses_network(d)) {
-                if let Some(r) = st.rt.get_mut(&d.id) {
-                    match r.status.state {
-                        "stopped" => {}
-                        "error" => {
-                            if d.enabled {
-                                failed.push(d.id.clone());
-                            }
-                        }
-                        _ => r.kick = true,
-                    }
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        self.mutate(id, |defs| {
+            defs.retain(|d| d.id != id);
+            for d in defs {
+                if d.after.as_deref() == Some(id) {
+                    d.after = None;
                 }
             }
-            failed
+            Ok(())
+        })
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.mutate(id, |defs| {
+            let d = defs.iter_mut().find(|d| d.id == id).ok_or("unknown tunnel")?;
+            d.enabled = enabled;
+            Ok(())
+        })
+    }
+
+    /// Validate and persist a private copy before touching live definitions or children.
+    fn mutate(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Vec<TunnelDef>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let guard = self.lifecycle.lock().unwrap();
+        let mut defs = {
+            let st = self.state.lock().unwrap();
+            if st.shutdown {
+                return Err("shutting down".into());
+            }
+            if let Some(e) = &st.load_error {
+                return Err(e.clone());
+            }
+            st.defs.clone()
         };
-        for id in failed {
-            self.start(&id);
-        }
+        edit(&mut defs)?;
+        save_json(&self.path, &defs).map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
+        self.replace(guard, HashSet::from([id.to_string()]), Some(defs), None);
+        Ok(())
+    }
+
+    pub fn start_enabled(&self) {
+        self.restart_matching(|_| true);
+    }
+
+    pub fn restart(&self, id: &str) {
+        self.restart_matching(|d| d.id == id);
+    }
+
+    pub fn on_resume(&self) {
+        self.restart_matching(uses_network);
+    }
+
+    fn restart_matching(&self, matches: impl Fn(&TunnelDef) -> bool) {
+        let guard = self.lifecycle.lock().unwrap();
+        let ids = {
+            let st = self.state.lock().unwrap();
+            if st.shutdown {
+                return;
+            }
+            st.defs.iter().filter(|d| d.enabled && matches(d)).map(|d| d.id.clone()).collect()
+        };
+        self.replace(guard, ids, None, None);
     }
 
     pub fn shutdown(&self) {
-        let mut children: Vec<Child> = {
+        let _guard = self.lifecycle.lock().unwrap();
+        let children = {
             let mut st = self.state.lock().unwrap();
-            st.rt
-                .values_mut()
-                .filter_map(|r| {
-                    r.generation += 1;
-                    r.child.take()
-                })
-                .collect()
+            st.shutdown = true;
+            st.rt.values_mut().filter_map(|r| {
+                r.status = TunnelStatus::stopped(&r.status.id);
+                r.generation = r.status.revision;
+                r.child.take()
+            }).collect()
         };
-        for c in &mut children {
-            kill_child(c);
-        }
-        let _ = std::fs::remove_file(self.path.with_file_name("tunnel-pids.json"));
+        terminate(children);
+        self.save_pids();
     }
 
-    fn stop_runtime(&self, id: &str) {
-        let (child, status) = {
+    /// All down transitions use the same barrier. Invalidate the entire old
+    /// dependency chain atomically, reap it, then release the new supervisors.
+    fn replace(
+        &self,
+        guard: std::sync::MutexGuard<'_, ()>,
+        mut ids: HashSet<String>,
+        defs: Option<Vec<TunnelDef>>,
+        failure: Option<Failure>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut children = Vec::new();
+        let mut statuses = Vec::new();
+        {
             let mut st = self.state.lock().unwrap();
-            let Some(r) = st.rt.get_mut(id) else { return };
-            r.generation += 1;
-            let child = r.child.take();
-            r.status = TunnelStatus::stopped(id);
-            (child, r.status.clone())
-        };
-        if let Some(mut c) = child {
-            kill_child(&mut c);
-        }
-        self.emit(&status);
-        self.kick_dependents(id);
-    }
-
-    /// `id` went down: restart the tunnels that go through it, so they wait
-    /// for it to come back instead of hanging on a dead path.
-    fn kick_dependents(&self, id: &str) {
-        let mut st = self.state.lock().unwrap();
-        let deps: Vec<String> = st
-            .defs
-            .iter()
-            .filter(|d| d.enabled && d.after.as_deref() == Some(id))
-            .map(|d| d.id.clone())
-            .collect();
-        for dep in deps {
-            if let Some(r) = st.rt.get_mut(&dep) {
-                if r.status.state != "waiting" {
-                    r.kick = true;
-                }
-            }
-        }
-    }
-
-    /// The tunnel `def` must wait for: Some((name, is_running)), or None when
-    /// it has no (existing) dependency.
-    fn dependency(&self, def: &TunnelDef) -> Option<(String, bool)> {
-        let after = def.after.as_deref()?;
-        let st = self.state.lock().unwrap();
-        let dep = st.defs.iter().find(|d| d.id == after)?;
-        let running = st.rt.get(after).is_some_and(|r| r.status.state == "running");
-        Some((dep.name.clone(), running))
-    }
-
-    fn start(&self, id: &str) {
-        let (child, generation) = {
-            let mut st = self.state.lock().unwrap();
-            let Some(r) = st.rt.get_mut(id) else { return };
-            r.generation += 1;
-            let child = r.child.take();
-            r.kick = false;
-            r.status.restarts = 0;
-            (child, r.generation)
-        };
-        if let Some(mut c) = child {
-            kill_child(&mut c);
-        }
-        let this = self.clone();
-        let id = id.to_string();
-        std::thread::spawn(move || this.supervise(id, generation));
-    }
-
-    /// Update the status if this supervisor is still current. Returns false if
-    /// the supervisor has been superseded and must exit.
-    fn set_status(&self, id: &str, gen: u64, f: impl FnOnce(&mut TunnelStatus)) -> bool {
-        let status = {
-            let mut st = self.state.lock().unwrap();
-            let Some(r) = st.rt.get_mut(id) else { return false };
-            if r.generation != gen {
-                return false;
-            }
-            f(&mut r.status);
-            r.status.clone()
-        };
-        self.emit(&status);
-        true
-    }
-
-    fn log_stderr(&self, id: &str, run: u64, line: String) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(r) = st.rt.get_mut(id) {
-            if r.run == run {
-                r.last_err = Some(line.clone());
-            }
-            if r.logs.len() >= MAX_LOG_LINES {
-                r.logs.pop_front();
-            }
-            r.logs.push_back(line);
-        }
-    }
-
-    fn log(&self, id: &str, line: String) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(r) = st.rt.get_mut(id) {
-            if r.logs.len() >= MAX_LOG_LINES {
-                r.logs.pop_front();
-            }
-            r.logs.push_back(line);
-        }
-    }
-
-    fn supervise(&self, id: String, gen: u64) {
-        let mut backoff_idx = 0usize;
-        loop {
-            let def = {
-                let st = self.state.lock().unwrap();
-                match (st.defs.iter().find(|d| d.id == id), st.rt.get(&id)) {
-                    (Some(d), Some(r)) if r.generation == gen => d.clone(),
-                    _ => return,
-                }
-            };
-            // Ordered start: wait until the tunnel this one depends on is up.
-            if let Some((name, false)) = self.dependency(&def) {
-                let waiting = {
-                    let st = self.state.lock().unwrap();
-                    st.rt.get(&id).is_some_and(|r| r.status.state == "waiting")
-                };
-                if !waiting {
-                    self.log(&id, format!("[sshy] waiting for {name}"));
-                    if !self.set_status(&id, gen, |s| {
-                        s.state = "waiting";
-                        s.message = Some(format!("waiting for {name}"));
-                        s.pid = None;
-                        s.retry_at = None;
-                    }) {
-                        return;
+            // Include old edges before delete clears references. Don't revive
+            // unrelated commands that have already exhausted their retry budget.
+            loop {
+                let before = ids.len();
+                for d in &st.defs {
+                    if d.enabled && d.after.as_ref().is_some_and(|a| ids.contains(a))
+                        && st.rt[&d.id].status.state != "error"
+                    {
+                        ids.insert(d.id.clone());
                     }
                 }
-                std::thread::sleep(Duration::from_millis(300));
-                {
-                    let mut st = self.state.lock().unwrap();
-                    let Some(r) = st.rt.get_mut(&id) else { return };
-                    if r.generation != gen {
-                        return;
-                    }
-                    r.kick = false; // a kick while waiting changes nothing
-                }
-                backoff_idx = 0;
-                continue;
-            }
-
-            let (program, args) = match build_command(&def) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.set_status(&id, gen, |s| {
-                        s.state = "error";
-                        s.message = Some(e);
-                        s.pid = None;
-                    });
-                    return;
-                }
-            };
-
-            let mut cmd = Command::new(&program);
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0); // so kill_child reaches its children too
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            // Linux: have the kernel SIGTERM the child if sshy dies abruptly.
-            #[cfg(target_os = "linux")]
-            unsafe {
-                use std::os::unix::process::CommandExt;
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
-
-            let started = Instant::now();
-            let spawn_result = cmd.spawn();
-            let exit_message: String = match spawn_result {
-                Err(e) => format!("failed to start `{program}`: {e}"),
-                Ok(mut child) => {
-                    #[cfg(windows)]
-                    if let Some(job) = self.job.as_ref() {
-                        job.assign(&child);
-                    }
-                    let pid = child.id();
-                    self.record_pid(
-                        &id,
-                        pid,
-                        std::iter::once(&program).chain(args.iter()).cloned().collect::<Vec<_>>().join(" "),
-                    );
-                    let run = {
-                        let mut st = self.state.lock().unwrap();
-                        match st.rt.get_mut(&id) {
-                            Some(r) => {
-                                r.run += 1;
-                                r.last_err = None;
-                                r.run
-                            }
-                            None => 0,
-                        }
-                    };
-                    if let Some(stderr) = child.stderr.take() {
-                        let this = self.clone();
-                        let id = id.clone();
-                        std::thread::spawn(move || {
-                            for_each_line(stderr, |line| this.log_stderr(&id, run, line));
-                        });
-                    }
-                    // stdout only goes to the log (local programs print there);
-                    // stderr's last line is what explains an exit.
-                    if let Some(stdout) = child.stdout.take() {
-                        let this = self.clone();
-                        let id = id.clone();
-                        std::thread::spawn(move || {
-                            for_each_line(stdout, |line| this.log(&id, line));
-                        });
-                    }
-                    let stale = {
-                        let mut st = self.state.lock().unwrap();
-                        match st.rt.get_mut(&id) {
-                            Some(r) if r.generation == gen => {
-                                r.child = Some(child);
-                                None
-                            }
-                            _ => Some(child),
-                        }
-                    };
-                    if let Some(mut c) = stale {
-                        kill_child(&mut c);
-                        return;
-                    }
-                    self.log(&id, format!("$ {}", preview(&def).unwrap_or_default()));
-                    if !self.set_status(&id, gen, |s| {
-                        s.state = "connecting";
-                        s.message = None;
-                        s.pid = Some(pid);
-                        s.since = Some(now_ms());
-                        s.retry_at = None;
-                    }) {
-                        return;
-                    }
-
-                    let probe = probe_addr(&def);
-                    let mut up = false;
-                    // Monitor loop.
-                    loop {
-                        std::thread::sleep(Duration::from_millis(300));
-                        let (kicked_child, exited) = {
-                            let mut st = self.state.lock().unwrap();
-                            let Some(r) = st.rt.get_mut(&id) else { return };
-                            if r.generation != gen {
-                                return; // stop()/start() already killed the child
-                            }
-                            if r.kick {
-                                r.kick = false;
-                                backoff_idx = 0;
-                                (r.child.take(), Some(RESTARTED.to_string()))
-                            } else {
-                                let msg = match r.child.as_mut().map(|c| c.try_wait()) {
-                                    Some(Ok(Some(status))) => {
-                                        r.child = None;
-                                        let what = match status.code() {
-                                            Some(c) => format!("exited with code {c}"),
-                                            None => "terminated by a signal".to_string(),
-                                        };
-                                        Some(match r.last_err.take() {
-                                            Some(l) => format!("{what}: {l}"),
-                                            None => what,
-                                        })
-                                    }
-                                    Some(Ok(None)) => None,
-                                    Some(Err(e)) => {
-                                        r.child = None;
-                                        Some(e.to_string())
-                                    }
-                                    None => Some("process lost".into()),
-                                };
-                                (None, msg)
-                            }
-                        };
-                        if let Some(mut c) = kicked_child {
-                            kill_child(&mut c);
-                        }
-                        if let Some(msg) = exited {
-                            break msg;
-                        }
-                        if !up {
-                            let ready = match probe {
-                                Some(addr) => {
-                                    TcpStream::connect_timeout(&addr, Duration::from_millis(300))
-                                        .is_ok()
-                                }
-                                None => started.elapsed() > Duration::from_secs(3),
-                            };
-                            if ready {
-                                up = true;
-                                if !self.set_status(&id, gen, |s| {
-                                    s.state = "running";
-                                    s.since = Some(now_ms());
-                                }) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            self.kick_dependents(&id);
-            if started.elapsed() > Duration::from_secs(30) {
-                backoff_idx = 0;
-            }
-            let delay = if exit_message == RESTARTED {
-                0
-            } else if let Some(&d) = BACKOFF.get(backoff_idx) {
-                backoff_idx += 1;
-                d
-            } else {
-                let n = BACKOFF.len();
-                self.log(&id, format!("[sshy] {exit_message}; gave up after {n} retries"));
-                self.set_status(&id, gen, |s| {
-                    s.state = "error";
-                    s.message = Some(format!("gave up after {n} retries: {exit_message}"));
-                    s.pid = None;
-                    s.retry_at = None;
-                });
-                return;
-            };
-            self.log(&id, format!("[sshy] {exit_message}; retrying in {delay}s"));
-            if !self.set_status(&id, gen, |s| {
-                s.state = "retrying";
-                s.message = Some(exit_message);
-                s.pid = None;
-                s.retry_at = Some(now_ms() + delay * 1000);
-                s.restarts += 1;
-            }) {
-                return;
-            }
-
-            // Interruptible wait.
-            let deadline = Instant::now() + Duration::from_secs(delay);
-            while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(200));
-                let mut st = self.state.lock().unwrap();
-                let Some(r) = st.rt.get_mut(&id) else { return };
-                if r.generation != gen {
-                    return;
-                }
-                if r.kick {
-                    r.kick = false;
-                    backoff_idx = 0;
+                if ids.len() == before {
                     break;
                 }
             }
+            if let Some(defs) = defs {
+                st.defs = defs;
+            }
+            for id in ids {
+                let enabled = st.defs.iter().find(|d| d.id == id).map(|d| d.enabled);
+                let r = st.rt.entry(id.clone()).or_insert_with(|| Runtime::new(&id));
+                let failed = failure.as_ref().is_some_and(|f| f.id == id);
+                if let Some(child) = r.child.take() {
+                    if failed {
+                        children.insert(0, child);
+                    } else {
+                        children.push(child);
+                    }
+                }
+                let restarts = r.status.restarts;
+                r.status = TunnelStatus::stopped(&id);
+                // Globally unique even across deletion and re-creation of an ID.
+                r.generation = r.status.revision;
+                if enabled == Some(true) {
+                    r.status.state = "connecting";
+                }
+                if failed {
+                    r.status.restarts = restarts;
+                } else {
+                    r.failures = 0;
+                    statuses.push((r.status.clone(), None));
+                }
+                r.last_err = None;
+                if enabled.is_none() {
+                    st.rt.remove(&id);
+                }
+            }
         }
+        let had_children = !children.is_empty();
+        let exit = terminate(children);
+        if had_children {
+            self.save_pids();
+        }
+        if let Some(f) = failure {
+            let mut retry = None;
+            let mut st = self.state.lock().unwrap();
+            let r = st.rt.get_mut(&f.id).unwrap();
+            let reason = f.error.unwrap_or_else(|| {
+                let what = match exit.unwrap() {
+                    Ok(status) => match status.code() {
+                        Some(c) => format!("exited with code {c}"),
+                        None => "terminated by a signal".into(),
+                    },
+                    Err(e) => e.to_string(),
+                };
+                match f.stderr {
+                    Some(line) => format!("{what}: {line}"),
+                    None => what,
+                }
+            });
+            if f.uptime > Duration::from_secs(30) {
+                r.failures = 0;
+            }
+            r.status.pid = None;
+            if !f.invalid && r.failures < BACKOFF.len() {
+                let delay = BACKOFF[r.failures];
+                r.failures += 1;
+                r.log(format!("[sshy] {reason}; retrying in {delay}s"));
+                r.status.state = "retrying";
+                r.status.message = Some(reason);
+                r.status.retry_at = Some(now_ms() + delay * 1000);
+                r.status.restarts += 1;
+                retry = Some(Duration::from_secs(delay));
+            } else {
+                let message = if f.invalid {
+                    reason
+                } else {
+                    format!("gave up after {} retries: {reason}", BACKOFF.len())
+                };
+                r.log(format!("[sshy] {message}"));
+                r.status.state = "error";
+                r.status.message = Some(message);
+            }
+            r.status.revision = TunnelStatus::next_revision();
+            r.generation = r.status.revision;
+            statuses.push((r.status.clone(), retry));
+        }
+        drop(guard);
+        for (status, delay) in statuses {
+            self.emit(&status);
+            if matches!(status.state, "connecting" | "retrying") {
+                let this = self.clone();
+                std::thread::spawn(move || this.supervise(status.id, status.revision, delay));
+            }
+        }
+    }
+
+    fn reader(&self, stream: impl Read + Send + 'static, id: &str, gen: u64, stderr: bool) {
+        let state = self.state.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            for_each_line(stream, |line| {
+                let mut st = state.lock().unwrap();
+                if let Some(r) = st.rt.get_mut(&id).filter(|r| r.generation == gen) {
+                    if stderr {
+                        r.last_err = Some(bounded(&line, MAX_ERROR_BYTES));
+                    }
+                    r.log(line);
+                }
+            });
+        });
+    }
+
+    fn supervise(&self, id: String, gen: u64, delay: Option<Duration>) {
+        if let Some(delay) = delay {
+            let deadline = Instant::now() + delay;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                if !self.state.lock().unwrap().current(&id, gen) {
+                    return;
+                }
+            }
+        }
+        let (def, guard) = loop {
+            let guard = self.lifecycle.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if !st.current(&id, gen) {
+                return;
+            }
+            let State { defs, rt, .. } = &mut *st;
+            let Some(def) = defs.iter().find(|d| d.id == id && d.enabled) else { return };
+            let dep = def.after.as_ref().and_then(|a| defs.iter().find(|d| &d.id == a));
+            // A leader can exit between its own monitor ticks. Do not start
+            // another process against a known-dead prerequisite in that gap.
+            let Some(dep) = dep.filter(|d| !d.enabled || !rt.get_mut(&d.id).unwrap().ready()) else {
+                break (def.clone(), guard);
+            };
+            let message = format!("waiting for {}", dep.name);
+            let r = st.rt.get_mut(&id).unwrap();
+            let status = if r.status.state != "waiting" {
+                r.log(format!("[sshy] {message}"));
+                r.status.state = "waiting";
+                r.status.message = Some(message);
+                r.status.retry_at = None;
+                r.status.revision = TunnelStatus::next_revision();
+                Some(r.status.clone())
+            } else {
+                None
+            };
+            drop(st);
+            drop(guard);
+            if let Some(status) = status {
+                self.emit(&status);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        // Keep the lifecycle guard from the readiness check through spawn and
+        // registration. Shutdown or a replacement can never miss a child.
+        let started = Instant::now();
+        let result = build_command(&def).map_err(|e| (e, true)).and_then(|(program, args)| {
+            ManagedChild::spawn(&program, &args)
+                .map_err(|e| (format!("failed to start `{program}`: {e}"), false))
+        });
+        let mut child = match result {
+            Ok(child) => child,
+            Err((error, invalid)) => {
+                let failure = Failure {
+                    id: id.clone(),
+                    error: Some(bounded(&error, MAX_ERROR_BYTES)),
+                    invalid,
+                    uptime: Duration::ZERO,
+                    stderr: None,
+                };
+                self.replace(guard, HashSet::from([id]), None, Some(failure));
+                return;
+            }
+        };
+        let stdout = child.child.stdout.take().unwrap();
+        let stderr = child.child.stderr.take().unwrap();
+        let status = {
+            let mut st = self.state.lock().unwrap();
+            let r = st.rt.get_mut(&id).unwrap();
+            r.log(format!("$ {}", preview(&def).unwrap_or_default()));
+            r.status.state = "connecting";
+            r.status.message = None;
+            r.status.pid = Some(child.child.id());
+            r.status.since = Some(now_ms());
+            r.status.retry_at = None;
+            r.status.revision = TunnelStatus::next_revision();
+            r.child = Some(child);
+            r.status.clone()
+        };
+        self.reader(stdout, &id, gen, false);
+        self.reader(stderr, &id, gen, true);
+        self.save_pids();
+        drop(guard);
+        self.emit(&status);
+
+        let mut probe = probe_addrs(&def);
+        let mut up = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            if !self.state.lock().unwrap().current(&id, gen) {
+                return;
+            }
+            let ready = !up && match &probe {
+                Ok(Some(addrs)) => addrs.iter().any(|addr| {
+                    TcpStream::connect_timeout(addr, Duration::from_millis(300)).is_ok()
+                }),
+                Ok(None) => started.elapsed() > Duration::from_secs(3),
+                Err(_) => {
+                    probe = probe_addrs(&def);
+                    false
+                }
+            };
+            let guard = self.lifecycle.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if !st.current(&id, gen) {
+                return;
+            }
+            let r = st.rt.get_mut(&id).unwrap();
+            let exited = r.child.as_mut().unwrap().exited();
+            match exited {
+                Ok(false) if ready => {
+                    up = true;
+                    r.status.state = "running";
+                    r.status.since = Some(now_ms());
+                    r.status.revision = TunnelStatus::next_revision();
+                    let status = r.status.clone();
+                    drop(st);
+                    drop(guard);
+                    self.emit(&status);
+                }
+                Ok(false) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                _ => {
+                    let failure = Failure {
+                        id: id.clone(),
+                        error: exited.err().map(|e| e.to_string()),
+                        invalid: false,
+                        uptime: started.elapsed(),
+                        stderr: r.last_err.take(),
+                    };
+                    drop(st);
+                    self.replace(guard, HashSet::from([id]), None, Some(failure));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct Failure {
+    id: String,
+    error: Option<String>,
+    invalid: bool,
+    uptime: Duration,
+    stderr: Option<String>,
+}
+
+impl State {
+    fn current(&self, id: &str, gen: u64) -> bool {
+        !self.shutdown && self.rt.get(id).is_some_and(|r| r.generation == gen)
     }
 }
 
@@ -1191,11 +1288,27 @@ impl Runtime {
         Self {
             generation: 0,
             child: None,
-            kick: false,
+            failures: 0,
             status: TunnelStatus::stopped(id),
             logs: VecDeque::new(),
-            run: 0,
+            log_bytes: 0,
             last_err: None,
+        }
+    }
+
+    fn ready(&mut self) -> bool {
+        self.status.state == "running"
+            && self.child.as_mut().is_some_and(|c| matches!(c.exited(), Ok(false)))
+    }
+
+    fn log(&mut self, mut line: String) {
+        if line.len() > MAX_LINE_BYTES {
+            line = bounded(&line, MAX_LINE_BYTES);
+        }
+        self.log_bytes += line.len();
+        self.logs.push_back(line);
+        while self.logs.len() > MAX_LOG_LINES || self.log_bytes > MAX_LOG_BYTES {
+            self.log_bytes -= self.logs.pop_front().unwrap().len();
         }
     }
 }
@@ -1225,6 +1338,216 @@ mod tests {
     }
 
     #[test]
+    fn bounds_lines_and_retained_log_bytes() {
+        let mut input = vec![0xff; 2_000_000];
+        input.extend_from_slice(b"\rprogress\r\nlast");
+        let mut r = Runtime::new("x");
+        for_each_line(&input[..], |l| r.log(l));
+        assert!(r.logs[0].len() <= MAX_LINE_BYTES);
+        assert_eq!(r.logs[1], "progress");
+        assert_eq!(r.logs[2], "last");
+        for _ in 0..300 {
+            r.log("x".repeat(MAX_LINE_BYTES));
+        }
+        assert_eq!(r.log_bytes, MAX_LOG_BYTES);
+        assert_eq!(r.logs.len(), MAX_LOG_BYTES / MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn validates_ports_and_normalizes_bind_and_target() {
+        let mut d = def(TunnelKind::Local);
+        d.bind = Some("::1".into());
+        d.target_host = Some("2001:db8::2".into());
+        assert!(build_command(&d).unwrap().1.contains(&"[::1]:8888:[2001:db8::2]:8889".into()));
+        d.bind = Some("[::]".into());
+        assert_eq!(probe_addrs(&d).unwrap().unwrap(), vec!["[::1]:8888".parse::<SocketAddr>().unwrap()]);
+        d.bind = Some("invalid address".into());
+        assert!(probe_addrs(&d).is_err());
+        d.target_port = Some(0);
+        assert!(build_command(&d).is_err());
+        d.kind = TunnelKind::Custom;
+        d.host = "  gpu  ".into();
+        d.command = Some("echo ok".into());
+        normalize_def(&mut d);
+        assert_eq!(d.host, "gpu");
+        assert_eq!((d.bind.as_ref(), d.target_port), (None, None));
+        assert_eq!(probe_addrs(&d).unwrap().unwrap().len(), 2);
+        d.listen_port = None;
+        assert!(probe_addrs(&d).unwrap().is_none());
+        d.listen_port = Some(0);
+        assert!(build_command(&d).is_err());
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sshy-test-{}-{}", std::process::id(), new_id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_read_or_replace_never_commits() {
+        let dir = temp_dir();
+        let path = dir.join("tunnels.json");
+        let t = TunnelManager::load(None, path.clone());
+        let mut d = def(TunnelKind::Dynamic);
+        d.host = " gpu ".into();
+        t.upsert(d.clone()).unwrap();
+        assert_eq!(load_defs(&path).unwrap()[0].host, "gpu");
+        let before = t.snapshot().statuses[0].revision;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap(); // force rename failure even as root
+        assert!(t.set_enabled("x", true).is_err());
+        assert!(t.delete("x").is_err());
+        assert!(!t.snapshot().defs[0].enabled);
+        assert_eq!(t.snapshot().statuses[0].revision, before);
+        let unreadable = TunnelManager::load(None, path.clone());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(unreadable.upsert(d).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn eventually(mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_exit_and_stop_clean_up_term_ignoring_descendants() {
+        use std::io::BufRead;
+        for natural in [true, false] {
+            let end = if natural { "exit 7" } else { "wait" };
+            let script = format!("(trap '' TERM; echo ready; exec sleep 10) & {end}");
+            let mut c = ManagedChild::spawn("sh", &["-c".into(), script]).unwrap();
+            let mut reader = io::BufReader::new(c.child.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            if natural {
+                eventually(|| c.exited().unwrap());
+            }
+            let start = Instant::now();
+            let status = terminate(vec![c]).unwrap().unwrap();
+            if natural {
+                assert_eq!(status.code(), Some(7));
+            }
+            // The worker inherited stdout, so EOF proves it no longer holds the pipe.
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_invalidates_dependency_chain_and_stale_supervisors() {
+        let dir = temp_dir();
+        let path = dir.join("tunnels.json");
+        let registry = dir.join("tunnel-pids.json");
+        let t = TunnelManager::load(None, path.clone());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut d = def(TunnelKind::Custom);
+        d.command = Some("sleep 30".into());
+        d.enabled = true;
+        d.listen_port = Some(listener.local_addr().unwrap().port());
+        for (id, after) in [("a", None), ("b", Some("a")), ("c", Some("b"))] {
+            d.id = id.into();
+            d.after = after.map(str::to_string);
+            t.upsert(d.clone()).unwrap();
+            d.host.clear(); // only A is a direct wake target
+        }
+        eventually(|| t.snapshot().statuses.iter().all(|s| s.state == "running"));
+        let old = t.snapshot();
+        let gen = t.state.lock().unwrap().rt["a"].generation;
+        drop(listener);
+        t.restart("a");
+        let after = t.snapshot();
+        for (new, prior) in after.statuses.iter().zip(&old.statuses) {
+            assert_ne!(new.state, "running");
+            assert!(new.revision > prior.revision);
+        }
+        eventually(|| t.snapshot().statuses[1..].iter().all(|s| s.state == "waiting" && s.pid.is_none()));
+        t.on_resume();
+        t.set_enabled("a", false).unwrap();
+        t.on_resume();
+        t.supervise("a".into(), gen, None);
+        let stopped = t.snapshot();
+        assert_eq!(stopped.statuses[0].state, "stopped");
+        assert!(stopped.statuses[0].revision > after.statuses[0].revision);
+        assert!(!registry.exists());
+        t.delete("a").unwrap();
+        assert!(load_defs(&path).unwrap()[0].after.is_none());
+        eventually(|| registry.exists());
+        t.shutdown();
+        t.restart("b");
+        t.on_resume();
+        assert!(t.snapshot().statuses.iter().all(|s| s.state == "stopped"));
+        assert!(!registry.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_resume_disable_and_shutdown_cannot_revive_a_child() {
+        let dir = temp_dir();
+        let t = TunnelManager::load(None, dir.join("tunnels.json"));
+        let mut d = def(TunnelKind::Custom);
+        d.command = Some("sleep 30".into());
+        d.enabled = true;
+        d.listen_port = None;
+        t.upsert(d).unwrap();
+        eventually(|| t.snapshot().statuses[0].pid.is_some());
+        let registry = dir.join("tunnel-pids.json");
+        for quitting in [false, true] {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    t.on_resume();
+                });
+                barrier.wait();
+                if quitting {
+                    t.shutdown();
+                } else {
+                    t.set_enabled("x", false).unwrap();
+                }
+            });
+            assert_eq!(t.snapshot().statuses[0].state, "stopped");
+            assert!(!registry.exists());
+            if !quitting {
+                t.set_enabled("x", true).unwrap();
+            }
+        }
+        assert!(t.set_enabled("x", true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_run_reaps_pid_and_disable_cancels_retry() {
+        let dir = temp_dir();
+        let t = TunnelManager::load(None, dir.join("tunnels.json"));
+        let mut d = def(TunnelKind::Custom);
+        d.command = Some("sh -c 'echo reason >&2; exit 7'".into());
+        d.enabled = true;
+        t.upsert(d).unwrap();
+        eventually(|| t.snapshot().statuses[0].state == "retrying");
+        let status = t.snapshot().statuses.remove(0);
+        assert_eq!(status.message.as_deref(), Some("exited with code 7: reason"));
+        assert_eq!(status.restarts, 1);
+        assert!(!dir.join("tunnel-pids.json").exists());
+        t.set_enabled("x", false).unwrap();
+        t.supervise("x".into(), status.revision, None);
+        assert_eq!(t.snapshot().statuses[0].state, "stopped");
+        t.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn strips_f_and_keeps_values() {
         let out = normalize_ssh(s(&["-fND", "1080", "-o", "BatchMode=no", "gpu"]));
         assert!(!out.contains(&"-fND".to_string()));
@@ -1247,10 +1570,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tunnels.json");
         std::fs::write(&path, "[{\"id\": \"a\", \"kind\": \"from-the-future\"}]").unwrap();
-        assert!(load_defs(&path).is_empty());
+        assert!(load_defs(&path).unwrap().is_empty());
         assert!(!path.exists());
         assert!(dir.join("tunnels.json.bad").exists());
-        assert!(load_defs(&path).is_empty()); // missing file: nothing to load
+        assert!(load_defs(&path).unwrap().is_empty()); // missing file: nothing to load
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1336,7 +1659,12 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn creates_windows_job_object() {
-        assert!(win_job::JobObject::new().is_some());
+    fn windows_job_resumes_the_assigned_process() {
+        let mut c = ManagedChild::spawn("cmd.exe", &s(&["/d", "/c", "exit 7"])).unwrap();
+        let start = Instant::now();
+        while !c.exited().unwrap() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(terminate(vec![c]).unwrap().unwrap().code(), Some(7));
     }
 }

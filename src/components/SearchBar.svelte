@@ -1,11 +1,16 @@
-<script lang="ts">
-  import { tick } from "svelte";
-  import { app } from "../lib/app.svelte";
-  import Icon from "./Icon.svelte";
-
+<script module lang="ts">
+  // One open search follows focus across keyed pane slots. Only its match
+  // counts and decorations belong to the currently mounted terminal.
   let query = $state("");
   let caseSensitive = $state(false);
   let regex = $state(false);
+</script>
+
+<script lang="ts">
+  import { onDestroy, tick } from "svelte";
+  import { app } from "../lib/app.svelte";
+  import Icon from "./Icon.svelte";
+
   let resultIndex = $state(-1);
   let resultCount = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
@@ -13,6 +18,12 @@
   let invalid = $state(false);
 
   const session = $derived(app.focused ? app.sessions.get(app.focused) : undefined);
+
+  onDestroy(() => {
+    if (app.searchOpen) return;
+    query = "";
+    caseSensitive = regex = false;
+  });
 
   // Focus & select when opened.
   $effect(() => {

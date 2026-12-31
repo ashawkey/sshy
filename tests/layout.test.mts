@@ -107,6 +107,9 @@ t("current tabs", cur.tabs.map((x) => [x.id, x.layout.type, x.focus]), [
   ["x", "pane", "x"],
 ]);
 t("current active fallback", cur.activeByHost, { h: "A", other: "x" });
+t("closing the last SSH pane preserves the pinned tab on restore", restoreSession({
+  selected: "h", terms: [], tabs: [], activeByHost: { h: "@tunnels" },
+}), { terms: [], tabs: [], activeByHost: { h: "@tunnels" } });
 
 console.log(fail ? `${fail} failed` : "all passed");
 if (fail) process.exit(1);

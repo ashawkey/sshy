@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { app, matchShortcut, SIDEBAR_DEFAULT } from "./lib/app.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import TabBar from "./components/TabBar.svelte";
@@ -10,13 +10,13 @@
   import Panes from "./components/Panes.svelte";
   import FilesPanel from "./components/FilesPanel.svelte";
   import FileViewer from "./components/FileViewer.svelte";
-  import { FILES_DEFAULT_W } from "./lib/files.svelte";
+  import { FILES_DEFAULT_W, FILES_MIN_W } from "./lib/files.svelte";
   import { files as filesApi } from "./lib/api";
 
   onMount(() => {
     void app.init();
     const onKey = (e: KeyboardEvent) => {
-      if (app.editing) return;
+      if (!app.ready || app.editing) return;
       const s = matchShortcut(e);
       if (!s) return;
       if (app.quickSwitchOpen && s !== "quickSwitch") return;
@@ -48,7 +48,12 @@
     void filesApi.visible(app.files.open ? app.selected : null).catch(() => {});
   });
 
-  // Sidebar drag-to-resize state.
+  // Preserve saved widths when the window temporarily becomes too narrow.
+  // At minimum window width, both panels at minimum size leave 190px + margins.
+  let viewport = $state(window.innerWidth);
+  const budget = $derived(Math.max(0, viewport - 230));
+  const leftWidth = $derived(app.sidebarCollapsed ? 0 : Math.min(app.sidebarWidth, Math.max(0, budget - (app.files.open ? FILES_MIN_W : 0))));
+  const rightWidth = $derived(app.files.open ? Math.min(app.files.width, budget - leftWidth) : 0);
   let resizing = $state(false);
   function startResize(e: PointerEvent, side: "left" | "right" = "left") {
     if (e.button !== 0) return;
@@ -56,7 +61,7 @@
     e.preventDefault();
     resizing = true;
     const startX = e.clientX;
-    const startW = side === "left" ? app.sidebarWidth : app.files.width;
+    const startW = side === "left" ? leftWidth : rightWidth;
     const onMove = (ev: PointerEvent) => {
       if (side === "left") app.setSidebarWidth(startW + (ev.clientX - startX));
       else app.files.setWidth(startW - (ev.clientX - startX));
@@ -72,32 +77,37 @@
     window.addEventListener("pointercancel", onUp);
   }
 
-  // Keep WebGL only on the terminals on screen, and focus the active pane.
+  // Geometry changes are handled by the terminals' debounced ResizeObservers.
+  // Only a visibility transition needs an immediate fit.
   $effect(() => {
     const visible = app.visible;
-    const focused = app.focused;
-    const modalOpen = Boolean(app.editing || app.quickSwitchOpen || app.files.viewer);
-    for (const t of app.terms) {
-      app.sessions.get(t.id)?.setVisible(visible.has(t.id));
-    }
-    if (!focused || modalOpen) return;
-    void tick().then(() => {
-      for (const id of visible) app.sessions.get(id)?.fitNow();
-      if (!app.searchOpen) app.sessions.get(focused)?.focus();
-    });
+    for (const t of app.terms) app.showSession(t.id, visible.has(t.id));
+  });
+  $effect(() => {
+    if (app.ready && app.focused && !app.editing && !app.quickSwitchOpen && !app.files.viewer) app.restoreFocus();
+  });
+  $effect(() => {
+    // Only host navigation dismisses an old preview. Explicitly opening a
+    // preview on another host (without switching terminals) is supported.
+    const host = app.selected;
+    const viewer = untrack(() => app.files.viewer);
+    if (viewer && viewer.host !== host) app.files.closeViewer();
   });
 
   const draggedTab = $derived(app.tabDrag ? app.tabs.find((t) => t.id === app.tabDrag?.tabId) : null);
 </script>
 
+<svelte:window bind:innerWidth={viewport} />
+
 <div
   class="app"
+  inert={!app.ready || app.editing !== null || app.quickSwitchOpen}
   class:collapsed={app.sidebarCollapsed}
   class:files-open={app.files.open}
   class:resizing
   class:tab-dragging={app.tabDrag !== null}
-  style:--sidebar-w="{app.sidebarCollapsed ? 0 : app.sidebarWidth}px"
-  style:--files-w="{app.files.open ? app.files.width : 0}px"
+  style:--sidebar-w="{leftWidth}px"
+  style:--files-w="{rightWidth}px"
 >
   <div class="sidebar-wrap">
     <Sidebar />

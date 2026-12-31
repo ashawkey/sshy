@@ -1,3 +1,4 @@
+import { tick } from "svelte";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type HostEntry, type TunnelDef, type TunnelStatus, type PtyTarget } from "./api";
@@ -6,6 +7,7 @@ import { applyTheme, loadTheme, nextTheme, watchTheme, type ThemeChoice } from "
 import { dirLabel } from "./command";
 import { loadFontSize, saveFontSize, stepFontSize } from "./fontsize";
 import { moveWithinGroup } from "./order";
+import { SessionStore } from "./persistence";
 import {
   findNeighbor,
   insertBeside,
@@ -266,16 +268,21 @@ class AppState {
   });
 
   private layoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private store = new SessionStore(api, (msg, e) => this.showToast(`${msg}: ${errText(e)}`));
+  private tunnelUpdates: Promise<unknown> = Promise.resolve();
+  private restoring = new Map<string, TermSession>();
 
   async init() {
     this.platform = await api.platform().catch(() => "linux");
     document.documentElement.dataset.platform = this.platform;
 
-    await Promise.all([this.reloadHosts(), this.reloadTunnels()]);
-
-    void listen<TunnelStatus>("tunnel-status", (e) => {
-      this.statuses[e.payload.id] = e.payload;
-    });
+    // Subscribe before taking the snapshot. Newer events may arrive while it is in flight.
+    await listen<TunnelStatus>("tunnel-status", ({ payload: status }) => {
+      if (!this.statuses[status.id] || this.statuses[status.id].revision <= status.revision) {
+        this.statuses[status.id] = status;
+      }
+    }).catch((e) => this.showToast(errText(e)));
+    await Promise.all([this.reloadHosts(), this.reloadTunnels().catch((e) => this.showToast(errText(e)))]);
     // After wake-up or when the network returns, fire any pending retry
     // backoff immediately (hosts that already gave up stay stopped for the user).
     void listen<number>("system-resumed", () => this.retryAllHosts());
@@ -289,25 +296,32 @@ class AppState {
       for (const s of this.sessions.values()) s.refreshTheme();
     });
 
-    void getCurrentWindow().onCloseRequested(async (e) => {
+    await getCurrentWindow().onCloseRequested(async (e) => {
       e.preventDefault();
+      await this.tunnelUpdates;
       await this.saveAll();
-      if (this.tunnels.some((t) => t.enabled)) {
-        await getCurrentWindow().hide().catch(() => {});
+      if (this.tunnels.some((t) => t.enabled) && !(await api.quitRequested())) {
+        await getCurrentWindow().hide().catch((e) => this.showToast(errText(e)));
       } else {
-        await getCurrentWindow().destroy().catch(() => {});
+        await getCurrentWindow().destroy().catch((e) => this.showToast(errText(e)));
       }
-    });
+    }).catch((e) => this.showToast(errText(e)));
     setInterval(() => void this.saveHistories(), 15_000);
     const alert = new IconAlert(this.platform);
     $effect.root(() => {
       $effect(() => alert.update(this.problems));
     });
     this.ready = true;
+    if (this.layoutTimer) this.persistLayout();
   }
 
   async reloadHosts() {
-    this.hosts = await api.listHosts().catch(() => []);
+    try {
+      this.hosts = await api.listHosts();
+      for (const c of this.fileStatCaches.values()) c.clear();
+    } catch (e) {
+      this.showToast(errText(e));
+    }
   }
 
   async openSshConfig() {
@@ -374,8 +388,7 @@ class AppState {
     await f.start(dir);
     if (f.error) return;
     f.view = "files";
-    f.query = "";
-    f.hits = [];
+    f.setQuery("");
     if (f.root && relativeTo(f.root, dir) !== null) {
       // Expand and load every folder along the path from root down to `dir`.
       const chain: string[] = [];
@@ -437,33 +450,49 @@ class AppState {
     if (!s.runCommand(cdCommand(dir, pwsh))) this.showToast("The terminal is busy (not at a prompt)");
   }
 
+  // Restore keyboard focus to the topmost remaining surface, never to a
+  // covered terminal. Recheck after Svelte has mounted/unmounted the overlay.
+  restoreFocus() {
+    void tick().then(() => {
+      if (!this.ready || this.editing || this.quickSwitchOpen || this.contextMenu) return;
+      if (this.files.viewer) document.querySelector<HTMLElement>(".viewer")?.focus();
+      else if (this.searchOpen) document.querySelector<HTMLInputElement>(".search-bar input")?.focus();
+      else if (this.focused) this.sessions.get(this.focused)?.focus();
+    });
+  }
+
   openSearch() {
     if (!this.focused) return;
     this.quickSwitchOpen = false;
     this.searchOpen = true;
+    this.restoreFocus();
   }
 
   closeSearch() {
     this.searchOpen = false;
     const s = this.focused ? this.sessions.get(this.focused) : undefined;
     s?.clearSearch();
-    s?.focus();
+    this.restoreFocus();
   }
 
   openQuickSwitch() {
-    this.quickSwitchOpen = !this.quickSwitchOpen;
+    if (this.quickSwitchOpen) this.closeQuickSwitch();
+    else this.quickSwitchOpen = true;
   }
 
   closeQuickSwitch() {
     this.quickSwitchOpen = false;
-    if (this.focused) this.sessions.get(this.focused)?.focus();
+    this.restoreFocus();
   }
 
   async reloadTunnels() {
     const snap = await api.tunnelsGet();
     this.tunnels = snap.defs;
     const st: Record<string, TunnelStatus> = {};
-    for (const s of snap.statuses) st[s.id] = s;
+    for (const s of snap.statuses) {
+      const current = this.statuses[s.id];
+      st[s.id] = current && current.revision > s.revision ? current : s;
+    }
     this.statuses = st;
   }
 
@@ -478,7 +507,9 @@ class AppState {
     const s = new TermSession(term.id, this.target(term.host), {
       onState: (state) => {
         const t = find();
-        if (t) t.state = state;
+        if (!t) return;
+        t.state = state;
+        if (state === "exited") this.clearUnusedRetry(term.host);
       },
       onLinkHover: (link) => {
         const t = find();
@@ -569,12 +600,21 @@ class AppState {
     if (this.contextMenu && "termId" in this.contextMenu && this.contextMenu.termId === id) this.contextMenu = null;
     this.sessions.get(id)?.dispose();
     this.sessions.delete(id);
-    void api.storeRemove(historyKey(id)).catch(() => {});
+    this.restoring.delete(id);
+    void this.store.save(historyKey(id), null);
     const idx = this.terms.findIndex((t) => t.id === id);
     if (idx < 0) return;
     const host = this.terms[idx].host;
     this.terms.splice(idx, 1);
-    if (!this.terms.some((t) => t.host === host)) {
+    this.clearUnusedRetry(host);
+  }
+
+  private clearUnusedRetry(host: string) {
+    const c = this.hostConn[host];
+    if (!c) return;
+    const pending = this.hostTimers.has(host) || c.state === "failed";
+    // In-flight attempts temporarily leave `reconnecting` until they settle.
+    if (!this.terms.some((t) => t.host === host && (t.state === "reconnecting" || (!pending && t.state !== "exited")))) {
       const timer = this.hostTimers.get(host);
       if (timer) clearTimeout(timer);
       this.hostTimers.delete(host);
@@ -642,7 +682,7 @@ class AppState {
     const next = findNeighbor(tab.layout, tab.focus, dir);
     if (!next) return;
     this.focusPane(next);
-    this.sessions.get(next)?.focus();
+    this.restoreFocus();
   }
 
   setSplitRatio(path: TreePath, ratio: number) {
@@ -668,7 +708,10 @@ class AppState {
     const src = this.tabs.find((t) => t.id === id);
     const dst = this.activeTab;
     if (!src || !dst || src === dst || src.host !== dst.host) return;
-    dst.layout = insertBeside(dst.layout, target, src.layout, zone);
+    // Closing or switching panes mid-drag can invalidate the hit test.
+    const layout = insertBeside(dst.layout, target, src.layout, zone);
+    if (layout === dst.layout) return;
+    dst.layout = layout;
     dst.focus = src.focus;
     this.tabs.splice(this.tabs.indexOf(src), 1);
     this.persistLayout();
@@ -893,28 +936,46 @@ class AppState {
     return "ok";
   }
 
-  async saveTunnel(def: TunnelDef) {
-    const saved = await api.tunnelUpsert($state.snapshot(def) as TunnelDef);
-    await this.reloadTunnels();
-    return saved;
+  // The native command handlers run on workers; keep fast consecutive UI
+  // changes ordered and reconcile optimistic switches even on save failure.
+  private updateTunnels<T>(change: () => Promise<T>) {
+    const job = this.tunnelUpdates.then(async () => {
+      try {
+        return await change();
+      } finally {
+        await this.reloadTunnels().catch((e) => this.showToast(errText(e)));
+      }
+    });
+    this.tunnelUpdates = job.catch(() => {});
+    return job;
   }
 
-  async deleteTunnel(id: string) {
-    await api.tunnelDelete(id);
-    await this.reloadTunnels();
+  saveTunnel(def: TunnelDef) {
+    const snapshot = $state.snapshot(def) as TunnelDef;
+    return this.updateTunnels(() => api.tunnelUpsert(snapshot));
   }
 
-  async setTunnelEnabled(id: string, enabled: boolean) {
+  deleteTunnel(id: string) {
+    return this.updateTunnels(() => api.tunnelDelete(id)).catch((e) => this.showToast(errText(e)));
+  }
+
+  setTunnelEnabled(id: string, enabled: boolean) {
     const t = this.tunnels.find((x) => x.id === id);
     if (t) t.enabled = enabled;
-    await api.tunnelSetEnabled(id, enabled);
+    return this.updateTunnels(() => api.tunnelSetEnabled(id, enabled)).catch((e) => this.showToast(errText(e)));
   }
 
   // --------------------------------------------------------- persistence
 
   persistLayout() {
     if (this.layoutTimer) clearTimeout(this.layoutTimer);
-    this.layoutTimer = setTimeout(() => void this.writeLayout(), 300);
+    this.layoutTimer = setTimeout(() => {
+      // Restoring one pane can already produce a new title while the rest of
+      // the layout is still loading. Never persist a partial list of panes.
+      if (!this.ready) return;
+      this.layoutTimer = null;
+      void this.writeLayout();
+    }, 300);
   }
 
   private async writeLayout() {
@@ -928,18 +989,16 @@ class AppState {
       tabs: $state.snapshot(this.tabs),
       activeByHost: $state.snapshot(this.activeByHost),
     };
-    await api.storeWrite(LAYOUT_KEY, JSON.stringify(layout)).catch(() => {});
+    await this.store.save(LAYOUT_KEY, JSON.stringify(layout));
   }
 
   private async restoreLayout() {
-    let layout: (StoredSession & Partial<SavedLayout>) | null = null;
-    try {
-      const raw = await api.storeRead(LAYOUT_KEY);
-      layout = raw ? JSON.parse(raw) : null;
-    } catch {
-      layout = null;
-    }
-    if (!layout || typeof layout !== "object") {
+    const layout = await this.store.read(LAYOUT_KEY, (raw) => {
+      const saved: StoredSession & Partial<SavedLayout> = JSON.parse(raw);
+      if (!saved || !Array.isArray(saved.tabs)) throw new Error("Invalid session layout");
+      return saved;
+    });
+    if (!layout) {
       this.newTab(LOCAL);
       return;
     }
@@ -952,35 +1011,58 @@ class AppState {
     this.selected = layout.selected || LOCAL;
 
     const saved = restoreSession(layout);
-    const histories = await Promise.all(
-      saved.terms.map((t) => api.storeRead(historyKey(t.id)).catch(() => null)),
-    );
-    saved.terms.forEach(({ id, host, title, workdir }, i) => {
-      const term: TermInfo = { id, host, title, workdir, state: "connecting" };
-      const s = this.makeSession(term);
-      if (histories[i]) s.restoreHistory(histories[i]!);
-      this.terms.push(term);
-      void s.connect();
-    });
     this.tabs = saved.tabs;
     this.activeByHost = saved.activeByHost;
+    // Fetch the visible panes first and bound simultaneous history reads and
+    // spawns. Keep the stored tab order independent of connection timing.
+    const visible = this.visible;
+    const ordered = saved.terms.sort((a, b) => Number(visible.has(b.id)) - Number(visible.has(a.id)));
+    for (let i = 0; i < ordered.length; i += 4) {
+      const batch = ordered.slice(i, i + 4);
+      const histories = await Promise.all(batch.map(({ id }) => this.store.read(historyKey(id), (text) => text)));
+      batch.forEach(({ id, host, title, workdir }, j) => {
+        const term: TermInfo = { id, host, title, workdir, state: "connecting" };
+        const session = this.makeSession(term);
+        if (histories[j]) session.restoreHistory(histories[j]!);
+        this.terms.push(term);
+        if (visible.has(id)) void session.connect();
+        else this.restoring.set(id, session);
+      });
+    }
+    // Do not keep the UI inert while ssh -G runs for background tabs.
+    const worker = async () => {
+      for (const [id, session] of this.restoring) {
+        this.restoring.delete(id);
+        await session.connect();
+      }
+    };
+    for (let i = 0; i < 4; i++) void worker();
+    if (!this.activeByHost[this.selected]) this.selectHost(this.selected);
+  }
 
-    if (!this.tabs.some((t) => t.host === this.selected)) this.selectHost(this.selected);
+  // If the user activates a tab while background restores are still queued,
+  // start its shell now, before the pane can accept input.
+  showSession(id: string, visible: boolean) {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    if (visible && this.restoring.delete(id)) void session.connect();
+    session.setVisible(visible);
   }
 
   async saveHistories(all = false) {
-    const jobs: Promise<unknown>[] = [];
+    const jobs: Promise<void>[] = [];
     for (const [id, s] of this.sessions) {
       if (!all && !s.dirty) continue;
+      const text = s.serialize();
       s.dirty = false;
-      jobs.push(api.storeWrite(historyKey(id), s.serialize()).catch(() => {}));
+      jobs.push(this.store.save(historyKey(id), text, () => { s.dirty = true; }));
     }
     await Promise.all(jobs);
   }
 
   async saveAll() {
     if (this.layoutTimer) clearTimeout(this.layoutTimer);
-    await Promise.all([this.writeLayout(), this.saveHistories(true)]);
+    await Promise.all([this.writeLayout(), this.saveHistories(true), this.store.flush()]);
   }
 }
 

@@ -118,8 +118,9 @@ with the app. If the third retry fails too, it stops with the error and waits fo
 ### Files
 
 The **Files** button at the right of the tab bar (`Mod+O`) opens a panel next to the terminals. Each host has
-one file tree, shared by all of its tabs; this computer has one too. Nothing is connected or run until you
-open the panel, and a host's file connection closes again a couple of minutes after you stop using it.
+one file tree, shared by all of its tabs; this computer has one too. File connections open on demand,
+including when validating a file path you hover over in a terminal. A host's file connection closes a
+couple of minutes after you stop using it and leave its panel.
 
 - **Go to the terminal's directory** (the ⌖ button, `Mod+J`) points the tree at the focused terminal's working
   directory. The other way round, a folder's menu has **cd here in terminal** and **New terminal here**.
@@ -132,7 +133,8 @@ open the panel, and a host's file connection closes again a couple of minutes af
 - **Git** runs only when you ask: **Check** lists staged, changed and untracked files and marks them in the
   tree; a file's **Changes** and **History** tabs show its diff against HEAD and its commits.
 - **Upload** by dragging files from your desktop onto a folder (or with the folder's menu); **Download**
-  from a file's or folder's menu. Uploads and downloads replace existing files after asking.
+  from a file's or folder's menu. Uploads and downloads replace existing files after asking. If a server
+  cannot replace a file atomically, sshy refuses the overwrite rather than deleting the original first.
 
 The file browser runs without prompts (`BatchMode=yes`), like tunnels: it needs key-based login. It shares one
 ssh connection per host (a ControlMaster under `/tmp/sshy-<uid>/`, except on Windows, or yours if your ssh

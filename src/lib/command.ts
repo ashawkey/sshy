@@ -49,12 +49,22 @@ export function commandName(cmd: string): string | null {
  * ending in a prompt character (the prompt changes after `cd`).
  */
 export function isPromptLine(beforeCursor: string, prompt: string): boolean {
-  const t = beforeCursor.replace(/\s+$/, "");
-  if (!t) return false;
-  if (t === prompt.replace(/\s+$/, "")) return true;
-  // A prompt leaves the cursor after "<char> " (e.g. "$ "); output such as
-  // "downloading 100%" doesn't.
-  return /\S.*[$#%❯›»] $/.test(beforeCursor);
+  if (prompt && beforeCursor.trimEnd() === prompt.trimEnd()) return true;
+  // Check the suffix first: a long line of ordinary output is not a prompt.
+  return /[$#%❯›»] $/.test(beforeCursor) && /\S/.test(beforeCursor.slice(0, -2));
+}
+
+/** Unlike title detection, require the entire line to be a known shell
+ * prompt. Callers must also check for input to the right of the cursor. */
+export function isIdlePrompt(before: string, powershell: boolean): boolean {
+  if (powershell) {
+    return /^(?:\([^)]+\) |\[[^\]]+\] )*PS [^<>]+> $/.test(before) && windowsPromptCwd(before) !== null;
+  }
+  if (!/[$#%❯›»] $/.test(before)) return false;
+  const prefix = before.slice(0, -2).replace(/^(?:\([\w.-]+\) )+/, "");
+  // bash (user@host:~/dir), zsh (user@host dir %), path + starship,
+  // and the common [user@host dir] prompt. Never accept a bare terminator.
+  return /^(?:[\w.-]+@[\w.-]+(?::[~/][^\s$#%❯›»]*| [^\s$#%❯›»]+ )?|[~/][^\s$#%❯›»]* ?|\[[\w.-]+@[\w.-]+(?: [^\s$#%❯›»]+)?\])$/.test(prefix);
 }
 
 /**
@@ -62,7 +72,7 @@ export function isPromptLine(beforeCursor: string, prompt: string): boolean {
  * "user@host:~/proj$" (bash), "user@host ~/proj %" (zsh), "~/proj ❯".
  */
 export function promptCwd(prompt: string): string | null {
-  const t = prompt.replace(/\s+$/, "");
+  const t = prompt.trimEnd();
   const m =
     /:\s*([~/][^\s$#%]*)\s*[$#%❯›»]$/.exec(t) ?? // bash: user@host:~/dir$
     /\s([~/]\S*)\s*[$#%❯›»]$/.exec(t) ?? // zsh/others: user@host ~/dir %

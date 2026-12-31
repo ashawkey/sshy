@@ -84,7 +84,7 @@ function safeHref(href: string): string | null {
 function relativeHref(href: string): string | null {
   const h = href.trim();
   if (!h || /^[a-z][a-z0-9+.-]*:/i.test(h) || h.startsWith("//")) return null;
-  return h.split("#")[0] || null;
+  return h;
 }
 
 /**
@@ -93,10 +93,21 @@ function relativeHref(href: string): string | null {
  * source when `allowImage(src)` (the caller loads local files as blobs),
  * otherwise as their alt text.
  */
-export function renderMarkdown(src: string, allowImage: (src: string) => boolean): string {
+export function renderMarkdown(src: string, allowImage: (src: string) => boolean, headings = new Map<string, number>()): string {
   const md = new Marked({ gfm: true, breaks: false });
   md.use({
     renderer: {
+      heading({ depth, tokens }: Tokens.Heading) {
+        const inner = this.parser.parseInline(tokens);
+        const base = inner.replace(/<[^>]*>|&(?:#\d+|\w+);/g, "").toLowerCase()
+          .replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, "").trim().replace(/\s+/g, "-") || "section";
+        let id = base;
+        let suffix = headings.get(base) ?? 0;
+        while (headings.has(id)) id = `${base}-${++suffix}`;
+        headings.set(base, suffix);
+        headings.set(id, 0);
+        return `<h${depth} id="${id}">${inner}</h${depth}>\n`;
+      },
       html({ text }: Tokens.HTML | Tokens.Tag) {
         return escapeHtml(text);
       },
@@ -140,11 +151,12 @@ export function renderNotebook(json: string, allowImage: (src: string) => boolea
     metadata?: { language_info?: { name?: string }; kernelspec?: { language?: string } };
   };
   const lang = nb.metadata?.language_info?.name ?? nb.metadata?.kernelspec?.language ?? "python";
+  const headings = new Map<string, number>();
   let out = "";
   for (const cell of nb.cells ?? []) {
     const src = joinSrc(cell.source);
     if (cell.cell_type === "markdown") {
-      out += `<div class="nb-md">${renderMarkdown(src, allowImage)}</div>`;
+      out += `<div class="nb-md">${renderMarkdown(src, allowImage, headings)}</div>`;
     } else if (cell.cell_type === "code") {
       const n = cell.execution_count ?? " ";
       out += `<div class="nb-cell"><div class="nb-prompt">[${n}]</div><pre class="nb-code"><code class="hljs">${highlight(src, lang)}</code></pre></div>`;
@@ -156,8 +168,8 @@ export function renderNotebook(json: string, allowImage: (src: string) => boolea
           body = `<pre class="nb-text nb-err">${escapeHtml(stripAnsi(((o.traceback as string[]) ?? []).join("\n")))}</pre>`;
         else {
           const img = ["image/png", "image/jpeg", "image/gif"].find((t) => data[t]);
-          if (img) body = `<img class="nb-img" src="data:${img};base64,${escapeHtml(joinSrc(data[img]).replace(/\s/g, ""))}" alt="">`;
-          else if (data["text/markdown"]) body = `<div class="nb-md">${renderMarkdown(joinSrc(data["text/markdown"]), allowImage)}</div>`;
+          if (img) body = `<img class="nb-img" loading="lazy" src="data:${img};base64,${escapeHtml(joinSrc(data[img]).replace(/\s/g, ""))}" alt="">`;
+          else if (data["text/markdown"]) body = `<div class="nb-md">${renderMarkdown(joinSrc(data["text/markdown"]), allowImage, headings)}</div>`;
           else if (data["text/plain"]) body = `<pre class="nb-text">${escapeHtml(joinSrc(data["text/plain"]))}</pre>`;
         }
         if (body) out += `<div class="nb-out">${body}</div>`;

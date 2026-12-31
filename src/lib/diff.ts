@@ -15,18 +15,14 @@ function lines(s: string): string[] {
   return l;
 }
 
-/** All rows of the diff from `a` to `b` (no folding). */
-export function diffRows(a: string, b: string): DiffRow[] {
+/** All rows (no folding), or null when the comparison timed out. */
+export function diffRows(a: string, b: string, timeout = DIFF_TIMEOUT_MS): DiffRow[] | null {
   const rows: DiffRow[] = [];
   let o = 1;
   let n = 1;
-  const parts = diffLines(a, b, { timeout: DIFF_TIMEOUT_MS }) as { value: string; added?: boolean; removed?: boolean }[] | undefined;
-  // On timeout: everything replaced.
-  const chunks = parts ?? [
-    { value: a, removed: true },
-    { value: b, added: true },
-  ];
-  for (const p of chunks) {
+  const parts = diffLines(a, b, { timeout });
+  if (!parts) return null;
+  for (const p of parts) {
     for (const text of lines(p.value)) {
       if (p.added) rows.push({ kind: "add", text, oldNo: null, newNo: n++ });
       else if (p.removed) rows.push({ kind: "del", text, oldNo: o++, newNo: null });
@@ -52,11 +48,11 @@ export function foldRows(rows: DiffRow[], open: Set<number> = new Set()): DiffRo
     const tail = j === rows.length ? 0 : CONTEXT;
     const id = gapId++;
     if (j - i > head + tail + 1 && !open.has(id)) {
-      out.push(...rows.slice(i, i + head));
+      for (let k = i; k < i + head; k++) out.push(rows[k]);
       out.push({ kind: "gap", count: j - i - head - tail, id });
-      out.push(...rows.slice(j - tail, j));
+      for (let k = j - tail; k < j; k++) out.push(rows[k]);
     } else {
-      out.push(...rows.slice(i, j));
+      for (let k = i; k < j; k++) out.push(rows[k]);
     }
     i = j;
   }

@@ -88,7 +88,7 @@ function mockFiles(cmd, a) {
     case "files_visible": return null;
     case "files_home": return homeOf(a.host);
     case "files_stat": return statOne(a.path);
-    case "files_stat_many": return (a.paths || []).map(statOne);
+    case "files_stat_many": return (a.paths || []).slice(0, 64).map(statOne);
     case "files_list": {
       const home = homeOf(a.host);
       const p = a.path === "~" ? home : a.path.startsWith("~/") ? `${home}/${a.path.slice(2)}` : a.path;
@@ -130,6 +130,7 @@ function mockFiles(cmd, a) {
     }
     case "files_read": {
       const nm = name(a.path);
+      if (nm === "deleted.py") throw "No such file";
       if (nm.endsWith(".png")) return { path: a.path, name: nm, size: PNG.length, mtime: Math.floor(now / 1000) - 60, kind: "image", mime: "image/png", text: null, truncated: false, tail: false };
       if (nm === "train.log") {
         const tail = !!a.tail;
@@ -150,7 +151,12 @@ function mockFiles(cmd, a) {
       { rel: "configs/large.yaml", path: "/home/dev/projects/diffusion/configs/large.yaml", from: null, status: "A", staged: true, unstaged: false, added: 2, removed: 0 },
       { rel: "metrics.csv", path: "/home/dev/projects/diffusion/metrics.csv", from: null, status: "?", staged: false, unstaged: true, added: null, removed: null },
     ] };
-    case "git_diff": return { status: "modified", old: TRAIN_PY.replace("lr: float = 1.2e-4", "lr: float = 3e-4").replace("        if step % 100 == 0:\n", ""), new: TRAIN_PY, binary: false, tooLarge: false };
+    case "git_diff":
+      if (q.get("test") === "diff") {
+        const old = "same\n".repeat(3000);
+        return { status: "modified", old, new: old + "needle\n" + "added\n".repeat(4998) + "needle\n", binary: false, tooLarge: false };
+      }
+      return name(a.path) === "deleted.py" ? { status: "deleted", old: TRAIN_PY, new: "", binary: false, tooLarge: false } : { status: "modified", old: TRAIN_PY.replace("lr: float = 1.2e-4", "lr: float = 3e-4").replace("        if step % 100 == 0:\n", ""), new: TRAIN_PY, binary: false, tooLarge: false };
     case "git_log": return [{ hash: "a1b2c3d4e5", short: "a1b2c3d", author: "dev", time: Math.floor(now / 1000) - 7200, subject: "Lower the learning rate", path: "train.py" }];
     default: return null;
   }
@@ -186,6 +192,9 @@ if (q.get("test") === "files-drop") setTimeout(async () => {
   };
   const res = {};
   try {
+    // Don't race the terminal's debounced prompt detection on slow renderers.
+    const f = window.__app.files.of("gpu-node-01");
+    await f.start("/home/dev/projects/diffusion");
     window.__app.toggleFiles(true);
     await sleep(450);
     document.getAnimations().forEach((a) => { try { a.finish(); } catch {} });
@@ -437,10 +446,16 @@ mockIPC((cmd, args) => {
   switch (cmd) {
     case "platform": return q.get("platform") || "linux";
     case "list_hosts": return hosts;
-    case "tunnels_get": return {defs, statuses: defs.map(d=>({id:d.id,message:null,pid:1,since:null,retryAt:null,restarts:0,...st[d.id]}))};
+    case "tunnels_get": return {defs: structuredClone(defs), statuses: defs.map(d=>({id:d.id,revision:1,message:null,pid:1,since:null,retryAt:null,restarts:0,...st[d.id]}))};
+    case "tunnel_set_enabled":
+      if (q.get("test") === "lifecycle") throw "Cannot save tunnels";
+      defs.find((d) => d.id === args.id).enabled = args.enabled;
+      return null;
+    case "pty_resize": (window.__sizes ||= []).push(args); return null;
     case "store_read": return args.name==="session.json" ? JSON.stringify(layout) : (q.get("history") && args.name==="history/t1.txt" ? "old line 1\r\nold line 2\r\n$ " : null);
     case "tunnel_preview": return "ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -N -L 8888:localhost:8888 gpu-node-01";
     case "pty_write": {
+      if (args.data.length > 4 << 20) throw "Terminal input queue full";
       (window.__writes ||= []).push(args.data);
       if (q.get("echo")) window.__chs[args.id.split("-")[0]]?.onmessage({ type: "data", data: args.data.replace(/\r/g, "\r\n") });
       return null;
@@ -468,7 +483,8 @@ mockIPC((cmd, args) => {
       (window.__opened ||= []).push(args.url);
       return null;
     case "plugin:clipboard-manager|read_text":
-      return q.get("test") === "selection" ? new Promise((r) => setTimeout(() => r("a\nb"), 20)) : null;
+      if (window.__clipboardError) throw "Clipboard unavailable";
+      return q.get("test") === "selection" ? new Promise((r) => setTimeout(() => r(window.__clipboard ?? "a\nb"), 20)) : null;
     case "plugin:clipboard-manager|write_text":
       (window.__copied ||= []).push(args.text);
       return null;
@@ -488,6 +504,88 @@ if (q.get("platform") === "macos") {
     document.body.appendChild(d);
   });
 }
+if (q.get("test") === "diff") setTimeout(async () => {
+  const frames = async () => {
+    for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+  };
+  const get = (selector) => document.querySelector(`.viewer ${selector}`);
+  const res = {};
+  app.files.openViewer({ host: app.selected, path: "/home/dev/projects/diffusion/train.py", tab: "changes" });
+  await import("/src/lib/highlight.ts");
+  await frames();
+  get(".gap").click();
+  await frames();
+  const body = get(".body");
+  body.scrollTop = body.scrollHeight;
+  await frames();
+  res.bottom = !!get('[data-row="7999"]');
+  get('[aria-label="Find"]').click();
+  await frames();
+  const input = get(".findbar input");
+  input.value = "needle";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await frames();
+  res.first = get(".cnt").textContent === "1/2" && !!get('[data-row="3000"]');
+  get('[aria-label="Next"]').click();
+  await frames();
+  res.last = get(".cnt").textContent === "2/2" && !!get('[data-row="7999"]');
+  res.virtual = document.querySelectorAll(".diff [data-row]").length < 2000;
+  const out = document.createElement("pre"); out.id = "difftest";
+  out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1000);
+if (q.get("test") === "lifecycle") setTimeout(async () => {
+  const frame = () => new Promise((resolve) => setTimeout(resolve, 50));
+  const host = app.selected;
+  const res = {};
+  await emit("tunnel-status", { id: "a", state: "error", revision: 3 });
+  await emit("tunnel-status", { id: "a", state: "running", revision: 2 });
+  await app.setTunnelEnabled("a", false);
+  res.rollback = app.tunnels.find((d) => d.id === "a").enabled && app.toast === "Cannot save tunnels";
+  res.revision = app.statuses.a.state === "error";
+  const path = "/home/dev/projects/diffusion/deleted.py";
+  app.files.openViewer({ host, path, tab: "changes" });
+  await import("/src/lib/highlight.ts");
+  await frame();
+  res.deleted = !!document.querySelector(".viewer .diff");
+  document.querySelector(".viewer .tabs .tab")?.click();
+  await frame();
+  res.tab = document.querySelector(".viewer .tabs .active")?.textContent === "File";
+  app.openQuickSwitch();
+  await frame();
+  document.querySelector(".palette input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await frame();
+  app.sessions.get(app.focused).focus();
+  res.focus = !!document.activeElement.closest(".viewer");
+  app.files.closeViewer();
+  const f = app.files.of(host);
+  await f.start(null);
+  f.search.query = "train";
+  const search = f.runSearch();
+  f.search.query = "";
+  await f.runSearch();
+  await search;
+  res.noStaleSearch = !f.searchResult && !f.searching;
+  const count = app.tabs.length;
+  app.mergeTab("t2", "gone", "right");
+  res.noOrphan = app.tabs.length === count && app.focused === "t1";
+  app.splitTab("h");
+  await frame();
+  window.__sizes = [];
+  for (let i = 0; i < 8; i++) {
+    app.setSplitRatio([], .55 - i * .03);
+    await Promise.resolve();
+  }
+  await frame();
+  res.debounced = !window.__sizes.length;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  res.finalSize = window.__sizes.length === 2;
+  app.hostConn[host] = { state: "failed", failures: 4 };
+  app.term("t1").state = "reconnecting";
+  app.closePane("t1");
+  res.noStaleAlert = !app.hostConn[host];
+  const out = document.createElement("pre"); out.id = "lifecycle";
+  out.textContent = JSON.stringify(res); document.body.appendChild(out);
+}, 1500);
 if (q.get("test") === "input") setTimeout(async () => {
   const ta = document.querySelector('.slot[style*="block"] .xterm-helper-textarea');
   window.__writes = [];
@@ -543,6 +641,21 @@ if (q.get("test") === "selection") setTimeout(async () => {
   key("v"); key("c");
   await new Promise((resolve) => setTimeout(resolve, 100));
   res.orderedPaste = take() === "\x1b[200~a\rb\x1b[201~" + copy;
+  // A failed paste must not execute the incomplete command before it.
+  window.__clipboardError = true;
+  key("v"); t.input("\r");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  res.readFailed = !take() && app.toast === "Could not paste clipboard";
+  window.__clipboardError = false;
+  window.__clipboard = "x".repeat((4 << 20) + 1);
+  key("v"); t.input("\r");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  res.writeFailed = !take() && app.toast === "Terminal input queue full";
+  const oversized = window.__clipboard;
+  window.__clipboard = undefined;
+  key("v"); s.paste(oversized); t.input("\r");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  res.queueOverflow = !take();
   key("v"); output(osc("end"));
   await new Promise((resolve) => setTimeout(resolve, 100));
   res.cancelPaste = !take();

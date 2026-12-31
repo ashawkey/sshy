@@ -15,6 +15,9 @@ pub struct Change {
     pub status: char,
     pub staged: bool,
     pub unstaged: bool,
+    /// The working-tree column can differ from the index column (e.g. AM).
+    #[serde(skip)]
+    pub worktree_status: char,
     pub added: Option<u64>,
     pub removed: Option<u64>,
 }
@@ -95,6 +98,7 @@ pub fn parse_status(out: &str) -> (Branch, Vec<Change>) {
             status,
             staged: x != ' ' && x != '?',
             unstaged: y != ' ',
+            worktree_status: y,
             added: None,
             removed: None,
         });
@@ -135,26 +139,40 @@ pub struct Commit {
     pub path: Option<String>,
 }
 
-/// `git log --name-only --format=%x1e%H%x1f%h%x1f%an%x1f%at%x1f%s`.
+/// `git log --name-only -z --format=%x00%H%x00%h%x00%an%x00%at%x00%s`.
+/// An empty field starts each commit. Git inserts one LF before the first path.
 pub fn parse_log(out: &str) -> Vec<Commit> {
-    out.split('\x1e')
-        .filter(|r| !r.trim().is_empty())
-        .filter_map(|rec| {
-            let (head, names) = rec.split_once('\n').unwrap_or((rec, ""));
-            let f: Vec<&str> = head.splitn(5, '\x1f').collect();
-            if f.len() < 5 {
-                return None;
-            }
-            Some(Commit {
-                hash: f[0].into(),
-                short: f[1].into(),
-                author: f[2].into(),
-                time: f[3].parse().unwrap_or(0),
-                subject: f[4].into(),
-                path: names.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string),
-            })
-        })
-        .collect()
+    let mut fields = out.split_terminator('\0').peekable();
+    let mut commits = Vec::new();
+    while fields.next() == Some("") {
+        let (Some(hash), Some(short), Some(author), Some(time), Some(subject)) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { break };
+        let mut path = None;
+        while let Some(name) = fields.next_if(|s| !s.is_empty()) {
+            let name = if path.is_none() { name.strip_prefix('\n').unwrap_or(name) } else { name };
+            path = Some(name.to_string());
+        }
+        commits.push(Commit {
+            hash: hash.into(), short: short.into(), author: author.into(), time: time.parse().unwrap_or(0), subject: subject.into(), path,
+        });
+    }
+    commits
+}
+
+/// `git diff[-tree] --raw --no-abbrev -M -z`. Rename/copy records have two
+/// paths; the object IDs already refer to the correct sides of the move.
+pub fn diff_objects<'a>(out: &'a str, path: &str) -> Option<(char, &'a str, &'a str)> {
+    let mut fields = out.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let mut meta = header.strip_prefix(':')?.split_whitespace().skip(2);
+        let (old, new, status) = (meta.next()?, meta.next()?, meta.next()?.chars().next()?);
+        let first = fields.next()?;
+        let dest = if matches!(status, 'R' | 'C') { fields.next()? } else { first };
+        if dest == path {
+            return Some((status, old, new));
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ search
@@ -190,20 +208,14 @@ fn utf16_index(s: &str, byte: usize) -> usize {
 /// byte ranges turned into UTF-16 ranges.
 pub fn make_match(line: u64, text: &str, byte_ranges: &[(usize, usize)]) -> Match {
     let text = text.trim_end_matches(['\n', '\r']);
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let first = byte_ranges.first().map(|r| r.0).unwrap_or(0);
-    let (mut start_b, mut end_b) = (0, text.len());
-    let mut prefix = "";
-    if chars.len() > MAX_PREVIEW_CHARS {
-        let first_ci = chars.iter().position(|&(b, _)| b >= first).unwrap_or(0);
-        let start_ci = first_ci.saturating_sub(40);
-        let end_ci = (start_ci + MAX_PREVIEW_CHARS).min(chars.len());
-        start_b = chars[start_ci].0;
-        end_b = if end_ci < chars.len() { chars[end_ci].0 } else { text.len() };
-        if start_ci > 0 {
-            prefix = "…";
-        }
-    }
+    let first = text.floor_char_boundary(byte_ranges.first().map_or(0, |r| r.0));
+    let start_b = if text.chars().nth(MAX_PREVIEW_CHARS).is_some() {
+        text[..first].char_indices().rev().nth(39).map_or(0, |(i, _)| i)
+    } else {
+        0
+    };
+    let end_b = text[start_b..].char_indices().nth(MAX_PREVIEW_CHARS).map_or(text.len(), |(i, _)| start_b + i);
+    let prefix = if start_b == 0 { "" } else { "…" };
     let body = &text[start_b..end_b];
     let shown = format!("{prefix}{body}");
     let off = prefix.encode_utf16().count();
@@ -219,13 +231,20 @@ pub fn make_match(line: u64, text: &str, byte_ranges: &[(usize, usize)]) -> Matc
     Match { line, text: shown, ranges }
 }
 
-fn json_text(v: &serde_json::Value) -> Option<String> {
-    if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
-        return Some(t.to_string());
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RgText {
+    Text(String),
+    Bytes(String),
+}
+
+impl RgText {
+    fn decode(self) -> String {
+        match self {
+            Self::Text(s) => s,
+            Self::Bytes(s) => String::from_utf8_lossy(&base64_decode(&s)).into_owned(),
+        }
     }
-    // Non-UTF-8 data comes base64-encoded; show it lossily.
-    let b = v.get("bytes")?.as_str()?;
-    Some(String::from_utf8_lossy(&base64_decode(b)).into_owned())
 }
 
 fn base64_decode(s: &str) -> Vec<u8> {
@@ -267,58 +286,125 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn push(&mut self, rel: &str, m: Match) {
+    fn stop(&mut self, cancel: &dyn Fn() -> bool) -> bool {
         if self.total >= MAX_MATCHES {
             self.limited = true;
-            return;
+            return true;
         }
+        cancel()
+    }
+
+    /// Tools group matches by file. Don't build previews for discarded
+    /// matches; return false when no further file can be accepted.
+    fn push(&mut self, rel: &str, preview: impl FnOnce() -> Match) -> bool {
         let rel = rel.strip_prefix("./").unwrap_or(rel);
         if self.files.last().is_none_or(|f| f.rel != rel) {
             if self.files.len() >= MAX_FILES {
                 self.limited = true;
-                return;
+                return false;
             }
             self.files.push(FileMatches { rel: rel.to_string(), path: String::new(), matches: Vec::new() });
         }
         let f = self.files.last_mut().unwrap();
         if f.matches.len() < MAX_PER_FILE {
-            f.matches.push(m);
+            f.matches.push(preview());
             self.total += 1;
+        } else {
+            self.limited = true;
         }
+        true
     }
 }
 
-/// `rg --json` output.
-pub fn parse_rg(out: &str, c: &mut Collector) {
-    for line in out.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+// Decode only the fields needed for previews, never a JSON tree of all
+// submatches (which include another copy of each matched string).
+#[derive(serde::Deserialize)]
+struct RgEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    data: RgData,
+}
+
+#[derive(serde::Deserialize)]
+struct RgData {
+    path: Option<RgText>,
+    lines: Option<RgText>,
+    line_number: Option<u64>,
+    #[serde(default, deserialize_with = "rg_ranges")]
+    submatches: Vec<(usize, usize)>,
+}
+
+fn rg_ranges<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<(usize, usize)>, D::Error> {
+    #[derive(serde::Deserialize)]
+    struct Span { start: usize, end: usize }
+    struct Ranges;
+    impl<'de> serde::de::Visitor<'de> for Ranges {
+        type Value = Vec<(usize, usize)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("rg submatches")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut ranges = Vec::new();
+            while ranges.len() < MAX_PREVIEW_CHARS {
+                let Some(m) = seq.next_element::<Span>()? else { return Ok(ranges) };
+                ranges.push((m.start, m.end));
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(ranges)
+        }
+    }
+    de.deserialize_seq(Ranges)
+}
+
+const MAX_RECORD: usize = 2 * 1024 * 1024;
+
+/// `rg --json` output. Ignore a record cut off by the process output cap.
+pub fn parse_rg(out: &[u8], c: &mut Collector, cancel: &dyn Fn() -> bool) -> Result<(), String> {
+    for line in out.split_inclusive(|&b| b == b'\n') {
+        if c.stop(cancel) {
+            break;
+        }
+        if line.len() > MAX_RECORD {
+            c.limited = true;
             continue;
         }
-        let d = &v["data"];
-        let (Some(path), Some(text)) = (json_text(&d["path"]), json_text(&d["lines"])) else { continue };
-        let ln = d["line_number"].as_u64().unwrap_or(0);
-        let ranges: Vec<(usize, usize)> = d["submatches"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| Some((m["start"].as_u64()? as usize, m["end"].as_u64()? as usize)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        c.push(&path, make_match(ln, &text, &ranges));
+        let event: RgEvent = match serde_json::from_slice(line) {
+            Ok(event) => event,
+            Err(_) if !line.ends_with(b"\n") => { c.limited = true; break }
+            Err(e) => return Err(format!("invalid rg output: {e}")),
+        };
+        if event.kind != "match" {
+            continue;
+        }
+        let d = event.data;
+        let path = d.path.ok_or("missing rg path")?.decode();
+        let text = d.lines.ok_or("missing rg line")?;
+        if !c.push(&path, || make_match(d.line_number.unwrap_or(0), &text.decode(), &d.submatches)) {
+            break;
+        }
     }
+    Ok(())
 }
 
-/// `grep -rn --null` output: `path\0line:text`. Ranges come from `find`.
-pub fn parse_grep(out: &[u8], c: &mut Collector, find: &dyn Fn(&str) -> Vec<(usize, usize)>) {
-    for rec in out.split(|&b| b == b'\n') {
-        let Some(z) = rec.iter().position(|&b| b == 0) else { continue };
-        let path = String::from_utf8_lossy(&rec[..z]);
-        let rest = String::from_utf8_lossy(&rec[z + 1..]);
+/// `grep -rn --null` output: `path\0line:text`. A path may contain newlines.
+pub fn parse_grep(mut out: &[u8], c: &mut Collector, cancel: &dyn Fn() -> bool, find: &dyn Fn(&str) -> Vec<(usize, usize)>) {
+    while !out.is_empty() && !c.stop(cancel) {
+        let Some(z) = out.iter().position(|&b| b == 0) else { c.limited = true; break };
+        let path = String::from_utf8_lossy(&out[..z]);
+        out = &out[z + 1..];
+        let Some(end) = out.iter().position(|&b| b == b'\n') else { c.limited = true; break };
+        let rec = &out[..end];
+        out = &out[end + 1..];
+        if rec.len() > MAX_RECORD {
+            c.limited = true;
+            continue;
+        }
+        let rest = String::from_utf8_lossy(rec);
         let Some((ln, text)) = rest.split_once(':') else { continue };
         let Ok(ln) = ln.parse::<u64>() else { continue };
-        c.push(&path, make_match(ln, text, &find(text)));
+        if !c.push(&path, || make_match(ln, text, &find(text))) {
+            break;
+        }
     }
 }
 
@@ -361,12 +447,12 @@ mod tests {
 
     #[test]
     fn log_records() {
-        let out = "\x1eabc\x1fab\x1fMe\x1f1700000000\x1finit: a\x1fb\n\nsub/a.txt\n\x1edef\x1fde\x1fYou\x1f1600000000\x1fold\n\nold/a.txt\n";
+        let out = "\0abc\0ab\0Me\x001700000000\0init: a\x1fb\0\nsub/a.txt\0\0def\0de\0You\x001600000000\0old\0\n old/a\n.txt \0";
         let l = parse_log(out);
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].subject, "init: a\x1fb");
         assert_eq!(l[0].path.as_deref(), Some("sub/a.txt"));
-        assert_eq!(l[1].path.as_deref(), Some("old/a.txt"));
+        assert_eq!(l[1].path.as_deref(), Some(" old/a\n.txt "));
         assert_eq!(l[1].time, 1600000000);
     }
 
@@ -376,7 +462,7 @@ mod tests {
 {"type":"match","data":{"path":{"text":"./a.txt"},"lines":{"text":"héllo world\n"},"line_number":2,"absolute_offset":2,"submatches":[{"match":{"text":"world"},"start":7,"end":12}]}}
 {"type":"match","data":{"path":{"bytes":"Yi50eHQ="},"lines":{"text":"x\n"},"line_number":1,"submatches":[]}}"#;
         let mut c = Collector::default();
-        parse_rg(out, &mut c);
+        parse_rg(out.as_bytes(), &mut c, &|| false).unwrap();
         assert_eq!(c.files.len(), 2);
         assert_eq!(c.files[0].rel, "a.txt");
         assert_eq!(c.files[0].matches[0].text, "héllo world");
@@ -400,7 +486,7 @@ mod tests {
     fn grep_output() {
         let out = b"./src/a.rs\x0012:let needle = 1;\nb.rs\x003:needle\n";
         let mut c = Collector::default();
-        parse_grep(out, &mut c, &|t| t.find("needle").map(|i| vec![(i, i + 6)]).unwrap_or_default());
+        parse_grep(out, &mut c, &|| false, &|t| t.find("needle").map(|i| vec![(i, i + 6)]).unwrap_or_default());
         assert_eq!(c.files[0].rel, "src/a.rs");
         assert_eq!(c.files[0].matches[0].line, 12);
         assert_eq!(c.files[0].matches[0].ranges, vec![(4, 10)]);
@@ -411,8 +497,63 @@ mod tests {
     fn collector_limits() {
         let mut c = Collector::default();
         for i in 0..(MAX_PER_FILE + 5) {
-            c.push("a", make_match(i as u64, "x", &[]));
+            c.push("a", || make_match(i as u64, "x", &[]));
         }
         assert_eq!(c.files[0].matches.len(), MAX_PER_FILE);
+        assert!(c.limited);
+    }
+
+    #[test]
+    fn stop_work_at_global_limits_and_cancellation() {
+        let mut c = Collector::default();
+        for i in 0..MAX_MATCHES {
+            c.push(&(i / MAX_PER_FILE).to_string(), || make_match(1, "x", &[]));
+        }
+        parse_rg(b"invalid json\n", &mut c, &|| false).unwrap();
+        assert!(c.limited);
+
+        let mut c = Collector::default();
+        let input: String = (0..=MAX_FILES).map(|n| format!("{n}\x001:{n}\n")).collect();
+        parse_grep(input.as_bytes(), &mut c, &|| false, &|text| {
+            assert!(text.parse::<usize>().unwrap() < MAX_FILES);
+            vec![]
+        });
+        assert!(c.limited);
+        assert_eq!(c.total, MAX_FILES);
+
+        let mut c = Collector::default();
+        let cancelled = std::cell::Cell::new(false);
+        parse_grep(input.as_bytes(), &mut c, &|| cancelled.get(), &|_| {
+            cancelled.set(true);
+            vec![]
+        });
+        parse_rg(b"invalid json\n", &mut c, &|| cancelled.get()).unwrap();
+        assert_eq!(c.total, 1);
+    }
+
+    #[test]
+    fn bounded_search_previews() {
+        let mut c = Collector::default();
+        let out = format!("a\x001:{}\n", "x".repeat(MAX_RECORD));
+        parse_grep(out.as_bytes(), &mut c, &|| false, &|_| panic!("oversize record reached matcher"));
+        assert!(c.limited);
+        assert_eq!(c.total, 0);
+
+        let spans = vec![serde_json::json!({"start": 0, "end": 1}); MAX_PREVIEW_CHARS * 2];
+        let data: RgData = serde_json::from_value(serde_json::json!({"submatches": spans})).unwrap();
+        assert_eq!(data.submatches.len(), MAX_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn search_discards_incomplete_records() {
+        let mut c = Collector::default();
+        parse_grep(b"a\nb\x001:ok\nx\x002:cut", &mut c, &|| false, &|_| vec![]);
+        assert!(c.limited);
+        assert_eq!(c.total, 1);
+        assert_eq!(c.files[0].rel, "a\nb");
+        let mut c = Collector::default();
+        parse_rg(b"{\"type\":", &mut c, &|| false).unwrap();
+        assert!(c.limited);
+        assert_eq!(c.total, 0);
     }
 }

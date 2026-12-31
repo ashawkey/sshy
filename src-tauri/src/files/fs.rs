@@ -3,12 +3,12 @@
 //! `ssh <host> <command>`). Remote connections are opened lazily, share an
 //! ssh ControlMaster, and are closed when the file browser stops using them.
 
-use super::sftp::{Attrs, Sftp, SftpReader, SftpWriter};
+use super::sftp::{check_cancel, Attrs, Sftp, SftpReader, SftpWriter};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -20,10 +20,13 @@ pub const LOCAL: &str = "@local";
 /// file panel shows that host).
 const IDLE_CLOSE: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub dir: bool,
+    pub regular: bool,
+    pub mode: Option<u32>,
     pub size: u64,
+    pub size_known: bool,
     pub mtime: u64,
     pub symlink: bool,
 }
@@ -96,23 +99,47 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn isolate(cmd: &mut Command) {
+    no_window(cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+}
+
+fn terminate(mut child: Child) {
+    // The leader hasn't been reaped, so its group id cannot have been reused.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// Run a command, collecting at most `max_out` bytes of stdout; stopped after
 /// `timeout`, or when `cancel` returns true. Partial output is kept.
 pub fn run(mut cmd: Command, timeout: Duration, max_out: usize, cancel: &dyn Fn() -> bool) -> io::Result<ExecOut> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut cmd);
+    isolate(&mut cmd);
+    let start = Instant::now();
     let mut child = cmd.spawn()?;
     let full = Arc::new(AtomicBool::new(false));
+    let stdout = Arc::new(Mutex::new(Vec::new()));
     let out = {
         let mut pipe = child.stdout.take().unwrap();
         let full = full.clone();
+        let stdout = stdout.clone();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
             let mut chunk = [0u8; 64 * 1024];
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let mut buf = stdout.lock().unwrap();
                         let room = max_out.saturating_sub(buf.len());
                         buf.extend_from_slice(&chunk[..n.min(room)]);
                         if n > room {
@@ -122,7 +149,6 @@ pub fn run(mut cmd: Command, timeout: Duration, max_out: usize, cancel: &dyn Fn(
                     }
                 }
             }
-            buf
         })
     };
     let err = {
@@ -135,27 +161,32 @@ pub fn run(mut cmd: Command, timeout: Duration, max_out: usize, cancel: &dyn Fn(
         });
         rx
     };
-    let start = Instant::now();
-    let (mut timed_out, mut cancelled, mut killed) = (false, false, false);
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
+    // A descendant may keep stdout open even after its parent exits. Keep
+    // enforcing the deadline until both the pipe and child are done.
+    let (code, timed_out, cancelled) = loop {
+        let timed_out = start.elapsed() >= timeout;
+        let cancelled = cancel();
+        if timed_out || cancelled || full.load(Ordering::SeqCst) {
+            terminate(child);
+            break (None, timed_out, cancelled);
         }
-        if !killed {
-            timed_out = start.elapsed() > timeout;
-            cancelled = cancel();
-            if timed_out || cancelled || full.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                killed = true;
+        if out.is_finished() {
+            if let Some(st) = child.try_wait()? {
+                break (st.code(), false, false);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stdout = out.join().unwrap_or_default();
+    let stdout = std::mem::take(&mut *stdout.lock().unwrap());
     // An ssh that forked a ControlPersist master leaves it holding stderr open.
-    let stderr = err.recv_timeout(Duration::from_millis(300)).unwrap_or_default();
+    let grace = if cancelled {
+        Duration::ZERO
+    } else {
+        timeout.saturating_sub(start.elapsed()).min(Duration::from_millis(300))
+    };
+    let stderr = err.recv_timeout(grace).unwrap_or_default();
     Ok(ExecOut {
-        code: if killed { None } else { status.and_then(|s| s.code()) },
+        code,
         stdout,
         stderr,
         truncated: full.load(Ordering::SeqCst),
@@ -166,30 +197,21 @@ pub fn run(mut cmd: Command, timeout: Duration, max_out: usize, cancel: &dyn Fn(
 
 // ------------------------------------------------------------------ remote
 
-struct Conn {
-    child: Child,
-    sftp: Arc<Sftp>,
-}
-
-impl Conn {
-    fn close(mut self) {
-        drop(self.sftp);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+struct Usage {
+    last_used: Instant,
+    inflight: usize,
 }
 
 pub struct Remote {
     pub host: String,
     /// Directory for sshy's ControlMaster sockets (None: no multiplexing).
     control_dir: Option<PathBuf>,
-    opts: OnceLock<Vec<String>>,
-    conn: Mutex<Option<Conn>>,
-    last_used: Mutex<Instant>,
-    inflight: AtomicUsize,
-    /// The connection went through our own ControlMaster (to stop on exit).
-    used_master: AtomicBool,
-    home: Mutex<Option<String>>,
+    opts: Mutex<Option<Vec<String>>>,
+    conn: Mutex<Option<Arc<Sftp>>>,
+    usage: Mutex<Usage>,
+    stopping: Arc<AtomicBool>,
+    /// Keep only our own options for -O exit, never a user's ControlPath.
+    master_opts: Mutex<Option<Vec<String>>>,
 }
 
 /// Marks a remote as in use while alive.
@@ -197,8 +219,9 @@ pub struct Busy(Arc<Remote>);
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        *self.0.last_used.lock().unwrap() = Instant::now();
-        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        let mut usage = self.0.usage.lock().unwrap();
+        usage.last_used = Instant::now();
+        usage.inflight -= 1;
     }
 }
 
@@ -225,23 +248,25 @@ impl Remote {
         Remote {
             host: host.to_string(),
             control_dir,
-            opts: OnceLock::new(),
+            opts: Mutex::new(None),
             conn: Mutex::new(None),
-            last_used: Mutex::new(Instant::now()),
-            inflight: AtomicUsize::new(0),
-            used_master: AtomicBool::new(false),
-            home: Mutex::new(None),
+            usage: Mutex::new(Usage { last_used: Instant::now(), inflight: 0 }),
+            stopping: Arc::default(),
+            master_opts: Mutex::new(None),
         }
     }
 
     pub fn busy(self: &Arc<Self>) -> Busy {
-        self.inflight.fetch_add(1, Ordering::SeqCst);
-        *self.last_used.lock().unwrap() = Instant::now();
+        self.usage.lock().unwrap().inflight += 1;
         Busy(self.clone())
     }
 
-    fn opts(&self) -> &[String] {
-        self.opts.get_or_init(|| {
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn opts(&self) -> Vec<String> {
+        self.opts.lock().unwrap().get_or_insert_with(|| {
             let mut o: Vec<String> = [
                 "BatchMode=yes",
                 "ConnectTimeout=10",
@@ -257,30 +282,30 @@ impl Remote {
             .collect();
             if let Some(dir) = &self.control_dir {
                 let mut g = Command::new("ssh");
-                g.args(["-G", &self.host]).stdin(Stdio::null()).stderr(Stdio::null());
-                no_window(&mut g);
-                let theirs = g
-                    .output()
-                    .map(|out| ssh_g_control_path(&String::from_utf8_lossy(&out.stdout)))
-                    .unwrap_or(false);
-                if !theirs {
+                g.args(["-G", &self.host]);
+                let probe = run(g, Duration::from_secs(3), 256 * 1024, &|| self.stopping());
+                if probe.is_ok_and(|out| out.ok() && !out.truncated && !ssh_g_control_path(&out.stdout_str())) {
                     let path = dir.join("%C").to_string_lossy().into_owned();
                     for v in ["ControlMaster=auto".to_string(), format!("ControlPath={path}"), "ControlPersist=60".into()] {
                         o.push("-o".into());
                         o.push(v);
                     }
-                    self.used_master.store(true, Ordering::SeqCst);
+                    *self.master_opts.lock().unwrap() = Some(o.clone());
                 }
             }
             o
-        })
+        }).clone()
     }
 
-    fn connect(&self) -> R<Conn> {
+    fn connect(&self) -> R<Arc<Sftp>> {
         let mut cmd = Command::new("ssh");
+        self.opts.lock().unwrap().take();
         cmd.args(self.opts()).arg("-s").arg(&self.host).arg("sftp");
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        no_window(&mut cmd);
+        isolate(&mut cmd);
+        if self.stopping() {
+            return Err("file browser shutting down".into());
+        }
         let mut child = cmd.spawn().map_err(|e| format!("failed to start ssh: {e}"))?;
         let stderr = Arc::new(Mutex::new(String::new()));
         {
@@ -304,11 +329,9 @@ impl Remote {
         }
         let out = child.stdout.take().unwrap();
         let inp = child.stdin.take().unwrap();
-        match Sftp::start(out, inp) {
-            Ok(sftp) => Ok(Conn { child, sftp: Arc::new(sftp) }),
+        match Sftp::start(out, inp, &|| self.stopping(), move || terminate(child)) {
+            Ok(sftp) => Ok(Arc::new(sftp)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 std::thread::sleep(Duration::from_millis(50)); // let the stderr reader finish
                 let err = stderr.lock().unwrap().clone();
                 let last = err.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
@@ -320,17 +343,20 @@ impl Remote {
     /// The host's SFTP session, connecting if needed (one at a time).
     pub fn sftp(&self) -> R<Arc<Sftp>> {
         let mut conn = self.conn.lock().unwrap();
-        if let Some(c) = conn.as_ref() {
-            if c.sftp.alive() {
-                return Ok(c.sftp.clone());
-            }
+        if self.stopping() {
+            return Err("file browser shutting down".into());
+        }
+        if let Some(s) = conn.as_ref().filter(|s| s.alive()) {
+            return Ok(s.clone());
         }
         if let Some(old) = conn.take() {
-            old.close();
+            old.shutdown();
         }
-        let c = self.connect()?;
-        let s = c.sftp.clone();
-        *conn = Some(c);
+        let s = self.connect()?;
+        if self.stopping() {
+            return Err("file browser shutting down".into());
+        }
+        *conn = Some(s.clone());
         Ok(s)
     }
 
@@ -338,8 +364,8 @@ impl Remote {
     pub fn with_sftp<T>(&self, op: impl Fn(&Arc<Sftp>) -> io::Result<T>) -> R<T> {
         let s = self.sftp()?;
         match op(&s) {
-            Err(e) if !s.alive() => {
-                let _ = e;
+            Err(e) if !matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+                && !s.alive() && !self.stopping() => {
                 let s = self.sftp()?;
                 op(&s).map_err(|e| e.to_string())
             }
@@ -348,42 +374,40 @@ impl Remote {
     }
 
     pub fn connected(&self) -> bool {
-        self.conn.lock().unwrap().as_ref().is_some_and(|c| c.sftp.alive())
+        self.conn.lock().unwrap().as_ref().is_some_and(|s| s.alive())
     }
 
     pub fn close(&self) {
-        if let Some(c) = self.conn.lock().unwrap().take() {
-            c.close();
+        let old = self.conn.lock().unwrap().take();
+        if let Some(s) = old {
+            s.shutdown();
         }
     }
 
     /// Close if idle (nothing in flight, unused for IDLE_CLOSE).
     pub fn close_if_idle(&self) {
-        if self.inflight.load(Ordering::SeqCst) == 0
-            && self.last_used.lock().unwrap().elapsed() > IDLE_CLOSE
-            && self.conn.lock().unwrap().is_some()
-        {
-            self.close();
+        let old = {
+            let usage = self.usage.lock().unwrap();
+            if usage.inflight != 0 || usage.last_used.elapsed() <= IDLE_CLOSE {
+                return;
+            }
+            self.conn.try_lock().ok().and_then(|mut conn| conn.take())
+        };
+        if let Some(s) = old {
+            s.shutdown();
         }
     }
 
     /// Ask our ControlMaster (if any) to exit.
     pub fn stop_master(&self) {
-        if !self.used_master.load(Ordering::SeqCst) {
-            return;
-        }
+        let Some(opts) = self.master_opts.lock().unwrap().take() else { return };
         let mut cmd = Command::new("ssh");
-        cmd.args(self.opts()).args(["-O", "exit", &self.host]);
+        cmd.args(opts).args(["-O", "exit", &self.host]);
         let _ = run(cmd, Duration::from_secs(2), 4096, &|| false);
     }
 
     pub fn home(&self) -> R<String> {
-        if let Some(h) = self.home.lock().unwrap().clone() {
-            return Ok(h);
-        }
-        let h = self.with_sftp(|s| s.realpath("."))?;
-        *self.home.lock().unwrap() = Some(h.clone());
-        Ok(h)
+        self.with_sftp(|s| s.home())
     }
 
     /// `ssh <host> "cd <dir> && exec <argv>"` (run by the remote login shell).
@@ -411,18 +435,109 @@ pub enum Fs {
 fn meta_of(attrs: &Attrs) -> Meta {
     Meta {
         dir: attrs.is_dir(),
+        regular: attrs.is_regular(),
+        mode: attrs.perm.map(|p| p & 0o777),
         size: attrs.size.unwrap_or(0),
+        size_known: attrs.size.is_some(),
         mtime: attrs.mtime.unwrap_or(0) as u64,
         symlink: attrs.is_link(),
     }
 }
 
-fn local_meta(p: &Path) -> io::Result<Meta> {
+fn local_meta(p: &Path, strict: bool) -> io::Result<Meta> {
     let lm = std::fs::symlink_metadata(p)?;
     let symlink = lm.file_type().is_symlink();
-    let m = if symlink { std::fs::metadata(p).unwrap_or(lm) } else { lm };
+    let m = if !symlink {
+        lm
+    } else if strict {
+        std::fs::metadata(p)?
+    } else {
+        std::fs::metadata(p).unwrap_or(lm)
+    };
     let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-    Ok(Meta { dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime, symlink })
+    Ok(Meta {
+        dir: m.is_dir(),
+        regular: m.is_file(),
+        #[cfg(unix)]
+        mode: Some(std::os::unix::fs::MetadataExt::mode(&m) & 0o777),
+        #[cfg(not(unix))]
+        mode: None,
+        size: if m.is_dir() { 0 } else { m.len() },
+        size_known: true,
+        mtime,
+        symlink,
+    })
+}
+
+fn local_reader(path: &str) -> R<std::fs::File> {
+    if !std::fs::metadata(path).map_err(es)?.is_file() {
+        return Err(format!("not a regular file: {path}"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A FIFO substituted between metadata and open must not block the worker.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOCTTY);
+    let f = options.open(path).map_err(es)?;
+    if !f.metadata().map_err(es)?.is_file() {
+        return Err(format!("not a regular file: {path}"));
+    }
+    Ok(f)
+}
+
+#[cfg(windows)]
+fn publish_new(from: &str, to: &str) -> R<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    if from.contains('\0') || to.contains('\0') {
+        return Err("NUL in file path".into());
+    }
+    let wide = |path: &str| path.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(from), wide(to));
+    // NUL-terminated buffers live through the call. No REPLACE_EXISTING or COPY_ALLOWED.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+        return Err(es(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(from: &str, to: &str) -> R<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let src = std::ffi::CString::new(from).map_err(|e| e.to_string())?;
+        let dst = std::ffi::CString::new(to).map_err(|e| e.to_string())?;
+        // Both paths are NUL-terminated and remain valid for the syscall.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP))
+            && err.raw_os_error() != Some(libc::ENOTSUP)
+        {
+            return Err(es(err));
+        }
+    }
+    // Older kernels and filesystems may not support exclusive rename. A link
+    // still publishes atomically without a check-then-rename race.
+    std::fs::hard_link(from, to).map_err(es)?;
+    std::fs::remove_file(from).map_err(|e| format!("published {to} but could not remove {from}: {e}"))
+}
+
+fn present<T>(result: io::Result<T>) -> io::Result<bool> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn es(e: io::Error) -> String {
@@ -517,12 +632,12 @@ impl Fs {
 
     pub fn stat(&self, path: &str) -> R<Meta> {
         match self {
-            Fs::Local => local_meta(Path::new(path)).map_err(es),
+            Fs::Local => local_meta(Path::new(path), false).map_err(es),
             Fs::Remote(r) => r.with_sftp(|s| s.stat(path)).map(|a| meta_of(&a)),
         }
     }
 
-    /// Stat many paths in one round-trip (expands `~` and normalizes each path).
+    /// Stat paths in batches (expands `~` and normalizes each path).
     pub fn stat_many(&self, paths: &[String]) -> R<Vec<Option<(String, Meta)>>> {
         let mut expanded = Vec::with_capacity(paths.len());
         for p in paths {
@@ -531,7 +646,7 @@ impl Fs {
         match self {
             Fs::Local => Ok(expanded
                 .into_iter()
-                .map(|p| local_meta(Path::new(&p)).ok().map(|m| (p, m)))
+                .map(|p| local_meta(Path::new(&p), false).ok().map(|m| (p, m)))
                 .collect()),
             Fs::Remote(r) => {
                 if expanded.is_empty() {
@@ -555,63 +670,134 @@ impl Fs {
 
     pub fn exists(&self, path: &str) -> R<bool> {
         match self {
-            Fs::Local => Ok(std::fs::symlink_metadata(path).is_ok()),
-            Fs::Remote(r) => match r.with_sftp(|s| s.lstat(path)) {
-                Ok(_) => Ok(true),
-                Err(_) if r.connected() => Ok(false),
-                Err(e) => Err(e),
-            },
+            Fs::Local => present(std::fs::symlink_metadata(path)).map_err(es),
+            Fs::Remote(r) => r.with_sftp(|s| present(s.lstat(path))),
+        }
+    }
+
+    /// Include dangling links; permission and transport errors are not absence.
+    pub fn exists_many(&self, dir: &str, names: &[String]) -> R<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self {
+            Fs::Local => {
+                let mut found = Vec::new();
+                for name in names {
+                    if self.exists(&self.join(dir, name))? {
+                        found.push(name.clone());
+                    }
+                }
+                Ok(found)
+            }
+            Fs::Remote(r) => r.with_sftp(|s| {
+                let paths: Vec<_> = names.iter().map(|n| posix_join(dir, n)).collect();
+                let mut found = Vec::new();
+                for (name, result) in names.iter().zip(s.lstat_many(&paths)) {
+                    if present(result)? {
+                        found.push(name.clone());
+                    }
+                }
+                Ok(found)
+            }),
         }
     }
 
     /// Directory entries (symlinks followed for type and size), at most `max`.
     pub fn list(&self, dir: &str, max: usize) -> R<(Vec<(String, Meta)>, bool)> {
+        self.list_impl(dir, max, None)
+    }
+
+    pub fn list_strict(&self, dir: &str, max: usize, cancel: &AtomicBool) -> R<(Vec<(String, Meta)>, bool)> {
+        self.list_impl(dir, max, Some(cancel))
+    }
+
+    fn list_impl(&self, dir: &str, max: usize, cancel: Option<&AtomicBool>) -> R<(Vec<(String, Meta)>, bool)> {
+        check_cancel(cancel).map_err(es)?;
+        let strict = cancel.is_some();
         match self {
             Fs::Local => {
                 let mut out = Vec::new();
                 for e in std::fs::read_dir(dir).map_err(es)? {
+                    check_cancel(cancel).map_err(es)?;
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(e) if strict => return Err(es(e)),
+                        Err(_) => continue,
+                    };
                     if out.len() >= max {
                         return Ok((out, true));
                     }
-                    let Ok(e) = e else { continue };
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let meta = local_meta(&e.path()).unwrap_or(Meta { dir: false, size: 0, mtime: 0, symlink: true });
+                    let name = if strict {
+                        e.file_name().into_string().map_err(|_| format!("non-UTF-8 filename in {dir}"))?
+                    } else {
+                        e.file_name().to_string_lossy().into_owned()
+                    };
+                    let meta = match local_meta(&e.path(), strict) {
+                        Ok(m) => m,
+                        Err(e) if strict => return Err(es(e)),
+                        Err(_) => Meta { symlink: true, ..Meta::default() },
+                    };
                     out.push((name, meta));
+                    check_cancel(cancel).map_err(es)?;
                 }
                 Ok((out, false))
             }
             Fs::Remote(r) => r.with_sftp(|s| {
-                let (entries, truncated) = s.read_dir(dir, max)?;
+                let (mut entries, truncated) = s.read_dir(dir, max, cancel)?;
+                check_cancel(cancel)?;
+                if strict && !truncated {
+                    // Some servers omit file types from READDIR. Resolve these
+                    // without following links before deciding whether to recurse.
+                    let missing: Vec<_> = entries.iter_mut().filter(|(_, a)| !a.has_type()).collect();
+                    let paths: Vec<_> = missing.iter().map(|(n, _)| posix_join(dir, n)).collect();
+                    for (entry, attrs) in missing.into_iter().zip(s.batch_attrs(&paths, false, cancel)) {
+                        entry.1 = attrs?;
+                    }
+                }
                 let links: Vec<String> =
                     entries.iter().filter(|(_, a)| a.is_link()).map(|(n, _)| posix_join(dir, n)).collect();
-                let mut targets = s.stat_many(&links).into_iter();
-                if !links.is_empty() && !s.alive() {
-                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sftp session closed"));
-                }
+                let mut targets = s.batch_attrs(&links, true, cancel);
                 let list = entries
                     .into_iter()
                     .map(|(name, a)| {
+                        check_cancel(cancel)?;
                         if a.is_link() {
-                            let t = targets.next().and_then(|t| t.ok());
-                            let mut m = t.as_ref().map(meta_of).unwrap_or(Meta { dir: false, size: 0, mtime: 0, symlink: true });
+                            let mut m = match targets.next().unwrap() {
+                                Ok(t) => meta_of(&t),
+                                Err(e) if strict || !s.alive() => return Err(e),
+                                Err(_) => Meta::default(),
+                            };
                             m.symlink = true;
-                            (name, m)
+                            Ok((name, m))
                         } else {
-                            (name, meta_of(&a))
+                            Ok((name, meta_of(&a)))
                         }
                     })
-                    .collect();
+                    .collect::<io::Result<_>>()?;
                 Ok((list, truncated))
             }),
         }
     }
 
     pub fn reader(&self, path: &str) -> R<Box<dyn Read + Send>> {
+        self.reader_sized(path, None)
+    }
+
+    pub fn reader_sized(&self, path: &str, size: Option<u64>) -> R<Box<dyn Read + Send>> {
         match self {
-            Fs::Local => Ok(Box::new(std::fs::File::open(path).map_err(es)?)),
+            Fs::Local => {
+                let f = local_reader(path)?;
+                if let Some(size) = size {
+                    if f.metadata().map_err(es)?.len() != size {
+                        return Err(format!("source file size changed: {path}"));
+                    }
+                }
+                Ok(Box::new(f))
+            }
             Fs::Remote(r) => {
-                let s = r.sftp()?;
-                Ok(Box::new(SftpReader::open(s, path).map_err(es)?))
+                let reader = r.with_sftp(|s| SftpReader::open_sized(s.clone(), path, size))?;
+                Ok(Box::new(reader))
             }
         }
     }
@@ -638,7 +824,7 @@ impl Fs {
         let start = size.saturating_sub(max as u64);
         match self {
             Fs::Local => {
-                let mut f = std::fs::File::open(path).map_err(es)?;
+                let mut f = local_reader(path)?;
                 if start > 0 {
                     f.seek(SeekFrom::Start(start)).map_err(es)?;
                 }
@@ -648,31 +834,32 @@ impl Fs {
             }
             Fs::Remote(r) => r.with_sftp(|s| {
                 let mut buf = Vec::new();
-                let limit = start.saturating_add(max as u64);
-                SftpReader::open_range(s.clone(), path, start, limit)?.take(max as u64).read_to_end(&mut buf)?;
+                SftpReader::open_range(s.clone(), path, start, size)?.take(max as u64).read_to_end(&mut buf)?;
                 Ok(buf)
             }),
         }
     }
 
-    pub fn writer(&self, path: &str) -> R<Box<dyn FileWriter>> {
+    pub fn writer_exclusive(&self, path: &str, mode: Option<u32>) -> R<Box<dyn FileWriter>> {
         match self {
-            Fs::Local => Ok(Box::new(std::fs::File::create(path).map_err(es)?)),
-            Fs::Remote(r) => Ok(Box::new(SftpWriter::create(r.sftp()?, path).map_err(es)?)),
+            Fs::Local => {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode.unwrap_or(0o600) & 0o777);
+                Ok(Box::new(options.open(path).map_err(es)?))
+            }
+            Fs::Remote(r) => Ok(Box::new(SftpWriter::create(r.sftp()?, path, mode).map_err(es)?)),
         }
     }
 
-    /// Rename, replacing an existing `to`.
-    pub fn rename(&self, from: &str, to: &str) -> R<()> {
+    /// Publish a completed staging file. Never unlink a destination, even
+    /// when the filesystem lacks the requested atomic operation.
+    pub fn publish(&self, from: &str, to: &str, replace: bool) -> R<()> {
         match self {
-            Fs::Local => {
-                #[cfg(windows)]
-                if Path::new(to).is_file() {
-                    std::fs::remove_file(to).map_err(es)?;
-                }
-                std::fs::rename(from, to).map_err(es)
-            }
-            Fs::Remote(r) => r.sftp()?.rename(from, to).map_err(es),
+            Fs::Local if replace => std::fs::rename(from, to).map_err(es),
+            Fs::Local => publish_new(from, to),
+            Fs::Remote(r) => r.sftp()?.publish(from, to, replace).map_err(es),
         }
     }
 
@@ -718,7 +905,11 @@ impl Fs {
             Fs::Remote(r) => {
                 // Bring up the (shared) connection first, for one clear error.
                 r.sftp()?;
-                let out = run(r.command(Some(dir), argv), timeout, max_out, cancel).map_err(es)?;
+                let cmd = r.command(Some(dir), argv);
+                if r.stopping() {
+                    return Err("file browser shutting down".into());
+                }
+                let out = run(cmd, timeout, max_out, &|| r.stopping() || cancel()).map_err(es)?;
                 if out.code == Some(255) {
                     return Err(with_hint(out.error()));
                 }
@@ -777,6 +968,7 @@ pub fn posix_parent(path: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct Hosts {
+    stopping: Arc<AtomicBool>,
     remotes: Mutex<HashMap<String, Arc<Remote>>>,
     /// Host whose file panel is on screen; its session is kept open.
     visible: Mutex<Option<String>>,
@@ -807,6 +999,10 @@ fn make_control_dir() -> Option<PathBuf> {
 
 impl Hosts {
     pub fn fs(&self, host: &str) -> R<Fs> {
+        let mut m = self.remotes.lock().unwrap();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("file browser shutting down".into());
+        }
         if host == LOCAL {
             return Ok(Fs::Local);
         }
@@ -814,8 +1010,11 @@ impl Hosts {
             return Err(format!("invalid host: {host}"));
         }
         let dir = self.control_dir.get_or_init(make_control_dir).clone();
-        let mut m = self.remotes.lock().unwrap();
-        let r = m.entry(host.to_string()).or_insert_with(|| Arc::new(Remote::new(host, dir))).clone();
+        let r = m.entry(host.to_string()).or_insert_with(|| {
+            let mut remote = Remote::new(host, dir);
+            remote.stopping = self.stopping.clone();
+            Arc::new(remote)
+        }).clone();
         Ok(Fs::Remote(r))
     }
 
@@ -825,6 +1024,9 @@ impl Hosts {
 
     /// Close sessions that the file panel no longer uses.
     pub fn reap(&self) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let visible = self.visible.lock().unwrap().clone();
         let all: Vec<_> = self.remotes.lock().unwrap().values().cloned().collect();
         for r in all {
@@ -844,7 +1046,8 @@ impl Hosts {
     }
 
     pub fn shutdown(&self) {
-        let all: Vec<_> = self.remotes.lock().unwrap().values().cloned().collect();
+        self.stopping.store(true, Ordering::SeqCst);
+        let all: Vec<_> = self.remotes.lock().unwrap().drain().map(|(_, r)| r).collect();
         let threads: Vec<_> = all
             .into_iter()
             .map(|r| {
@@ -911,6 +1114,80 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_creation_and_publication() {
+        let dir = std::env::temp_dir().join(format!("sshy-publish-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.to_str().unwrap();
+        let fs = Fs::Local;
+        let part = fs.join(dir, "part");
+        let dest = fs.join(dir, "dest");
+        let mut writer = fs.writer_exclusive(&part, Some(0o6700)).unwrap();
+        writer.write_all(b"new").unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        assert!(fs.writer_exclusive(&part, None).is_err());
+        let meta = fs.stat(&part).unwrap();
+        assert!(meta.regular && meta.size_known && meta.size == 3);
+        #[cfg(unix)]
+        assert_eq!(meta.mode, Some(0o700));
+        assert!(fs.reader_sized(&part, Some(4)).is_err());
+        let cancel = AtomicBool::new(true);
+        assert_eq!(fs.list_strict(dir, 1, &cancel).unwrap_err(), "cancelled");
+        cancel.store(false, Ordering::SeqCst);
+        assert!(!fs.list_strict(dir, 1, &cancel).unwrap().1);
+        assert!(fs.list_strict(dir, 0, &cancel).unwrap().1);
+        std::fs::write(&dest, b"old").unwrap();
+        assert!(fs.publish(&part, &dest, false).is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        assert!(fs.publish(&part, &format!("{dest}2\0suffix"), false).is_err());
+        assert!(fs.publish(&fs.join(dir, "missing"), &dest, true).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        fs.publish(&part, &dest, true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        fs.publish(&dest, &part, false).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        assert_eq!(fs.exists_many(dir, &["dest".into(), "part".into()]).unwrap(), ["part"]);
+        assert!(fs.exists_many(dir, &["bad\0name".into()]).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(Path::new(dir).join(std::ffi::OsStr::from_bytes(b"\xff")), b"").unwrap();
+            assert!(fs.list_strict(dir, 10, &cancel).is_err());
+            assert_eq!(fs.list(dir, 10).unwrap().0.len(), 2);
+            assert!(!fs.stat("/dev/null").unwrap().regular);
+            assert!(fs.reader("/dev/null").is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_publish_has_one_winner() {
+        let dir = std::env::temp_dir().join(format!("sshy-publish-race-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("dest");
+        let start = std::sync::Barrier::new(2);
+        let publish = |name: &str| {
+            let src = dir.join(name);
+            std::fs::write(&src, name).unwrap();
+            start.wait();
+            let won = Fs::Local.publish(src.to_str().unwrap(), dest.to_str().unwrap(), false).is_ok();
+            if won {
+                assert!(!src.exists());
+                assert_eq!(std::fs::read_to_string(&dest).unwrap(), name);
+            } else {
+                assert_eq!(std::fs::read_to_string(&src).unwrap(), name);
+            }
+            won
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| publish("a"));
+            let b = publish("b");
+            assert_ne!(a.join().unwrap(), b);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn exec_limits() {
         #[cfg(unix)]
         {
@@ -923,6 +1200,12 @@ mod tests {
                 .exec("/", &["sleep".into(), "5".into()], Duration::from_millis(100), 1000, &|| false)
                 .unwrap();
             assert!(out.timed_out && !out.ok());
+            let start = Instant::now();
+            let out = Fs::Local
+                .exec("/", &["sh".into(), "-c".into(), "printf ok; sleep 5 &".into()], Duration::from_millis(200), 10, &|| false)
+                .unwrap();
+            assert!(out.timed_out && start.elapsed() < Duration::from_secs(3));
+            assert_eq!(out.stdout, b"ok");
             let out = Fs::Local.exec("/", &["no-such-prog-xyz".into()], Duration::from_secs(1), 10, &|| false).unwrap();
             assert!(out.missing());
         }
@@ -957,9 +1240,10 @@ mod remote_tests {
             d = sh_quote(&data.to_string_lossy())
         );
         let ssh = bin.join("ssh");
-        std::fs::write(&ssh, script).unwrap();
+        std::fs::write(&ssh, &script).unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}:{}", bin.display(), original_path);
         std::env::set_var("PATH", path);
 
         let hosts = Hosts::default();
@@ -995,18 +1279,54 @@ mod remote_tests {
         assert!(s.contains("/sub\n") && s.ends_with("it's\n"), "{s:?}");
         assert!(fs.exec(&home, &["no-such-prog-xyz".into()], Duration::from_secs(5), 64, &|| false).unwrap().missing());
         // Write through SFTP, then idle close and reconnect.
-        let mut w = fs.writer(&fs.join(&home, "up.bin")).unwrap();
+        let mut w = fs.writer_exclusive(&fs.join(&home, "up.bin"), Some(0o600)).unwrap();
         w.write_all(&vec![7u8; 100_000]).unwrap();
         w.finish().unwrap();
         drop(w);
         assert_eq!(std::fs::metadata(data.join("up.bin")).unwrap().len(), 100_000);
         let Fs::Remote(r) = &fs else { unreachable!() };
+        std::os::unix::fs::symlink("missing", data.join("dangling")).unwrap();
+        let mut names = vec!["missing".into(); 1001];
+        names.extend(["a.txt".into(), "dangling".into()]);
+        assert_eq!(fs.exists_many(&home, &names).unwrap(), ["a.txt", "dangling"]);
+        let lease = r.busy();
+        r.usage.lock().unwrap().last_used = Instant::now() - IDLE_CLOSE;
+        hosts.reap();
         assert!(r.connected());
+        drop(lease);
+        r.usage.lock().unwrap().last_used = Instant::now() - IDLE_CLOSE;
+        hosts.reap();
+        assert!(!r.connected());
+        // A new session must re-read both ssh configuration and the home directory.
+        let script = script.replace("-G) exit", "-G) echo controlpath /theirs; exit")
+            .replace("&& exec /", "&& cd sub && exec /");
+        std::fs::write(&ssh, script).unwrap();
+        assert_eq!(fs.home().unwrap(), fs.join(&home, "sub"));
+        assert!(!r.opts().iter().any(|o| o.starts_with("ControlPath=")));
         hosts.on_resume();
         assert!(!r.connected());
         assert!(fs.exists(&fs.join(&home, "a.txt")).unwrap());
         assert!(!fs.exists(&fs.join(&home, "nope")).unwrap());
-        hosts.shutdown();
+        let attempts = std::cell::Cell::new(0);
+        let retry = r.with_sftp(|s| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                s.shutdown();
+            }
+            s.stat(&home)
+        });
+        assert!(retry.unwrap().is_dir());
+        assert_eq!(attempts.get(), 2);
+        // A failure caused by shutdown must not trigger another connection.
+        let result = r.with_sftp(|s| {
+            hosts.shutdown();
+            s.stat(&home)
+        });
+        assert!(result.is_err());
+        assert!(hosts.fs("new").is_err());
+        assert!(fs.home().is_err());
+        assert!(r.sftp().is_err());
+        std::env::set_var("PATH", original_path);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

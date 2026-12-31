@@ -10,7 +10,7 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, Channel, type FileStat, type PtyEvent, type PtyTarget } from "./api";
 import { isDark } from "./theme";
 import { ImeInputGuard, keySequence, osc52Text, safeWebUrl } from "./keys";
-import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
+import { isIdlePrompt, isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
 import { findFileCandidates, parseFileUri, resolveFileCandidates, type TerminalLink } from "./filelinks";
 import { MAX_HOST_FAILURES, type HostConn } from "./reconnect";
 import { TerminalSelection } from "./terminalSelection";
@@ -146,6 +146,7 @@ export class TermSession {
   readonly term: Terminal;
   private fit = new FitAddon();
   private search = new SearchAddon();
+  private searchFlags = { caseSensitive: false, regex: false };
   private serializer = new SerializeAddon();
   private webgl: WebglAddon | null = null;
   private webglDisabled = false;
@@ -175,11 +176,15 @@ export class TermSession {
   private sentSize = "";
   /** A program other than the shell owns the terminal (local shells only). */
   private programRunning = false;
+  private foregroundKnown = false;
+  private inputRevision = 0;
+  private parsedRevision = -1;
+  private pendingOutput = 0;
   /** Restored history is being parsed: xterm may answer queries in it, and
    *  those answers must not reach the shell as typed input. */
   private replaying = false;
   private drainId = 0;
-  private pendingPaste: Array<() => void> | null = null;
+  private pendingPaste: { queue: Array<() => void> | null; size: number; accepting: boolean } | null = null;
   private selection = new TerminalSelection();
   private copyKeyDown = false;
   /** Where the shell is: the local shell's cwd, or for ssh the prompt's
@@ -316,6 +321,14 @@ export class TermSession {
       e.preventDefault();
       e.stopPropagation();
       if (!this.copyKeyDown) this.copy();
+    }, true);
+    // Native Paste (notably macOS's Edit menu) must use the same ordering
+    // barrier as the keyboard shortcut and context menu.
+    this.el.addEventListener("paste", (e) => {
+      if (!e.clipboardData || !this.hasInputFocus) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.paste(e.clipboardData.getData("text/plain"));
     }, true);
     this.el.addEventListener("focusout", () => {
       this.copyKeyDown = false;
@@ -600,6 +613,7 @@ export class TermSession {
   /** Clear scrollback and screen. */
   clear() {
     this.term.clear();
+    this.dirty = true;
     this.term.focus();
   }
 
@@ -624,44 +638,65 @@ export class TermSession {
       return;
     }
     const action = this.selection.copy(native);
-    if ("input" in action) this.onInput(action.input);
-    else if ("text" in action) this.writeSelection(action.text);
+    if ("input" in action) {
+      this.imeGuard.flush();
+      this.onInput(action.input);
+    } else if ("text" in action) this.writeSelection(action.text);
     else this.hooks.notify(action.error);
   }
 
   /** Paste text from the system clipboard. */
-  paste() {
+  paste(nativeText?: string) {
     this.term.focus();
-    if (!this.activeProfile) {
-      const pty = this.ptyId;
-      void readText().then((text) => {
-        if (text && pty && this.ptyId === pty && !this.disposed && !this.activeProfile) this.term.paste(text);
-      }).catch(() => {});
-      return;
-    }
-    if (this.pendingPaste) {
-      this.pendingPaste.push(() => this.paste());
-      return;
-    }
+    if (!this.ptyId || this.disposed || this.replaying) return;
+    this.imeGuard.flush();
+    if (this.deferInput(() => this.paste(nativeText), nativeText?.length ?? 0)) return;
     // A later key (notably Copy or Save) must not overtake the clipboard read.
     // Replacing the profile or PTY drops the queue, including the clipboard data.
-    const queued: Array<() => void> = [];
+    const queued: NonNullable<typeof this.pendingPaste> = { queue: [], size: 0, accepting: false };
     this.pendingPaste = queued;
-    this.term.clearSelection();
-    this.selection.invalidate();
-    void readText().catch(() => {
-      if (this.pendingPaste === queued) this.hooks.notify("Could not paste clipboard");
-    }).then((text) => {
+    if (this.activeProfile) {
+      this.term.clearSelection();
+      this.selection.invalidate();
+    }
+    const clipboard = nativeText === undefined ? readText() : Promise.resolve(nativeText);
+    void clipboard.then((text) => {
       if (this.pendingPaste !== queued) return;
       // Let xterm parse a queued exit or buffer switch before delivering input.
-      this.term.write("", () => {
+      this.display("", (parsed) => {
         if (this.pendingPaste !== queued) return;
-        this.pendingPaste = null;
-        if (!this.ptyId || !this.visible || this.replaying || !this.hasInputFocus) return;
-        if (text) this.term.paste(text);
-        for (const send of queued) send();
+        if (!queued.queue || !text || !parsed || !this.ptyId || !this.visible || this.replaying || !this.hasInputFocus) {
+          this.pendingPaste = null;
+          return;
+        }
+        // xterm synchronously emits one normalized, possibly bracketed onData.
+        queued.accepting = true;
+        try {
+          this.term.paste(text);
+        } finally {
+          if (queued.accepting) this.pendingPaste = null; // no data emitted
+        }
       });
+    }, () => {
+      if (this.pendingPaste !== queued) return;
+      this.pendingPaste = null;
+      this.hooks.notify("Could not paste clipboard");
     });
+  }
+
+  private deferInput(send: () => void, size: number): boolean {
+    const pending = this.pendingPaste;
+    if (!pending) return false;
+    if (!pending.queue) return true;
+    if (pending.queue.length >= 4096 || pending.size + size > (4 << 20)) {
+      // Don't release a later Enter after dropping only part of the input.
+      pending.queue = null;
+      this.hooks.notify("Terminal input queue full");
+    } else {
+      pending.size += size;
+      pending.queue.push(send);
+    }
+    return true;
   }
 
   get isSsh() {
@@ -670,16 +705,20 @@ export class TermSession {
 
   /** The shell is waiting at its prompt (nothing else owns the terminal). */
   get atPrompt(): boolean {
-    if (this.state !== "connected" || this.term.buffer.active.type !== "normal") return false;
-    return this.isSsh ? this.cmd === null : !this.programRunning;
+    if (!this.ptyId || this.disposed || this.state !== "connected" || this.replaying || this.pendingOutput
+      || this.pendingPaste || this.imeGuard.busy || this.parsedRevision !== this.inputRevision) return false;
+    if (!this.isSsh && !isWin && (!this.foregroundKnown || this.programRunning)) return false;
+    const b = this.term.buffer.active;
+    if (b.type !== "normal" || this.term.modes.mouseTrackingMode !== "none") return false;
+    const y = b.baseY + b.cursorY;
+    if (b.getLine(y)?.translateToString(true, b.cursorX) || b.getLine(y + 1)?.isWrapped) return false;
+    return isIdlePrompt(this.cursorLine(true), isWin && !this.isSsh);
   }
 
   /** Type a command line at the prompt and run it. */
   runCommand(line: string) {
-    if (!this.ptyId || !this.atPrompt) return false;
-    // Ctrl-U first clears anything half-typed (POSIX shells; not PowerShell).
-    const clear = isWin && !this.isSsh ? "" : "\x15";
-    void api.ptyWrite(this.ptyId, clear + line + "\r").catch(() => {});
+    if (!this.atPrompt || /[\x00-\x1f\x7f]/.test(line)) return false;
+    this.onInput(line + "\r");
     this.term.focus();
     return true;
   }
@@ -786,15 +825,23 @@ export class TermSession {
         };
   }
 
+  private searchOptions(opts: { caseSensitive?: boolean; regex?: boolean }): ISearchOptions {
+    const flags = { caseSensitive: !!opts.caseSensitive, regex: !!opts.regex };
+    // addon-search updates lastSearchOptions before comparing them. Drop its
+    // cached term on flag changes, but keep it for next/previous navigation.
+    if (flags.caseSensitive !== this.searchFlags.caseSensitive || flags.regex !== this.searchFlags.regex) {
+      this.clearSearch();
+    }
+    this.searchFlags = flags;
+    return { ...flags, decorations: this.searchDecorations() };
+  }
+
   findNext(term: string, opts: { caseSensitive?: boolean; regex?: boolean } = {}): boolean {
     if (!term) {
       this.search.clearDecorations();
       return false;
     }
-    return this.search.findNext(term, {
-      ...opts,
-      decorations: this.searchDecorations(),
-    });
+    return this.search.findNext(term, this.searchOptions(opts));
   }
 
   findPrevious(term: string, opts: { caseSensitive?: boolean; regex?: boolean } = {}): boolean {
@@ -802,10 +849,7 @@ export class TermSession {
       this.search.clearDecorations();
       return false;
     }
-    return this.search.findPrevious(term, {
-      ...opts,
-      decorations: this.searchDecorations(),
-    });
+    return this.search.findPrevious(term, this.searchOptions(opts));
   }
 
   clearSearch() {
@@ -872,22 +916,34 @@ export class TermSession {
   restoreHistory(text: string) {
     this.resetSelection();
     this.replaying = true;
-    this.term.write(text);
+    this.display(text);
     // Don't stack dividers across restarts when nothing happened in between
     // (only the divider and a fresh prompt or two since the last restore).
     const tail = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trimEnd().split(/\r?\n/).slice(-3);
     if (!tail.some((l) => l.includes(RESTORED_MARK))) {
-      this.term.write("\r\n" + dim(`──────── ${RESTORED_MARK} ────────`) + "\r\n");
+      this.display("\r\n" + dim(`──────── ${RESTORED_MARK} ────────`) + "\r\n");
     }
     this.drainOutput();
   }
 
+  /** A rejected write has no completion callback. Don't strand PTY credits,
+   * replay suppression or the reconnect state machine if xterm refuses it. */
+  private display(text: string, done?: (parsed: boolean) => void) {
+    try {
+      this.term.write(text, done && (() => done(true)));
+    } catch (error) {
+      console.error("Terminal write failed", error);
+      done?.(false);
+    }
+  }
+
   private drainOutput() {
-    // CAN aborts partial escapes. Leave a disconnected full-screen program's
-    // mouse, focus, paste and alternate-screen modes without clearing history.
+    // CAN aborts partial escapes. DECSC saves into the *active* buffer: on
+    // normal it makes 1049l a no-op, on alternate it leaves 1049h's saved
+    // normal cursor intact. DECSTR resets modes and margins, not scrollback.
     const id = ++this.drainId;
     this.replaying = true;
-    this.term.write("\x18\x1b[?47;1000;1004;1006;2004l\x1b[?25h\x1b[0m", () => {
+    this.display("\x18\x1b7\x1b[?1049;1000;1006;2026l\x1b[!p\x1b[?12;25h\x1b[0m", () => {
       if (id === this.drainId) this.replaying = false;
     });
   }
@@ -906,25 +962,51 @@ export class TermSession {
     if (this.healthyTimer) clearTimeout(this.healthyTimer);
     if (this.ptyId) void api.ptyKill(this.ptyId).catch(() => {});
     this.tail = "";
+    this.connectedAt = 0;
     this.setCmd(null);
 
     const gen = ++this.gen;
     this.resetSelection();
     if (gen > 1) this.drainOutput();
-    const ptyId = `${this.id}-${gen}`;
+    // A webview reload reuses terminal ids and restarts generation counters.
+    const ptyId = `${this.id}-${crypto.getRandomValues(new Uint32Array(4)).join("-")}`;
+    this.foregroundKnown = false;
+    this.parsedRevision = -1;
+    this.pendingOutput = 0;
+    this.imeGuard.dispose();
     this.ptyId = ptyId;
     this.sentSize = "";
     this.programRunning = false;
     this.setState("connecting");
-    if (this.isSsh && this.lostBefore) this.term.write(dim(`[connecting…]`) + "\r\n");
+    if (this.isSsh && this.lostBefore) this.display(dim(`[connecting…]`) + "\r\n");
 
     const ch = new Channel<PtyEvent>();
+    let credit = 0;
     ch.onmessage = (ev) => {
-      if (gen !== this.gen) return;
+      if (gen !== this.gen || this.ptyId !== ptyId) return;
       if (ev.type === "data") {
-        this.term.write(ev.data);
-        this.dirty = true;
-        this.tail = (this.tail + ev.data).slice(-2048);
+        // Output already queued before a keystroke cannot be its echo.
+        const revision = this.inputRevision;
+        this.pendingOutput++;
+        this.display(ev.data, (parsed) => {
+          if (gen !== this.gen) return;
+          this.pendingOutput--;
+          credit += ev.bytes ?? 0;
+          if (credit && (!this.pendingOutput || credit >= 64 * 1024)) {
+            // A lost acknowledgement permanently shrinks the window. Close a
+            // broken transport rather than leaving a silent, frozen terminal.
+            void api.ptyAck(ptyId, credit).catch(() => {
+              if (this.disposed || this.ptyId !== ptyId) return;
+              void api.ptyKill(ptyId).catch(() => {});
+              this.onExit(-1);
+            });
+            credit = 0;
+          }
+          this.dirty = true;
+          this.parsedRevision = parsed ? revision : -1;
+          if (!this.pendingOutput && this.ptyId === ptyId && (this.isSsh || isWin)) this.schedulePromptCheck();
+        });
+        if (this.isSsh) this.tail = (this.tail + ev.data).slice(-2048);
         if (this.state === "connecting") {
           this.connectedAt = Date.now();
           this.setState("connected");
@@ -934,10 +1016,10 @@ export class TermSession {
             }, HEALTHY_AFTER);
           }
         }
-        if (this.isSsh || isWin) this.schedulePromptCheck();
       } else if (ev.type === "cwd") {
         this.setWorkdir(ev.path);
       } else if (ev.type === "foreground") {
+        this.foregroundKnown = true;
         this.programRunning = ev.busy;
         if (!this.isSsh) this.hooks.onProc(ev.name);
       } else {
@@ -945,21 +1027,27 @@ export class TermSession {
       }
     };
     try {
-      await api.ptySpawn(ptyId, this.target, this.term.cols, this.term.rows, this.workdir, ch);
-      if (gen !== this.gen) return;
-      this.sentSize = `${this.term.cols}x${this.term.rows}`;
+      const { cols, rows } = this.term;
+      await api.ptySpawn(ptyId, this.target, cols, rows, this.workdir, ch);
+      if (gen !== this.gen) {
+        void api.ptyKill(ptyId).catch(() => {});
+        return;
+      }
+      if (!this.ptyId) return;
+      this.sentSize = `${cols}x${rows}`;
       // The view may have been resized while the process was starting.
       this.fitNow();
     } catch (e) {
       if (gen !== this.gen) return;
-      this.term.write("\r\n" + warn(`[failed to start: ${e}]`) + "\r\n");
+      this.display("\r\n" + warn(`[failed to start: ${e}]`) + "\r\n");
       this.onExit(-1);
     }
   }
 
   private onExit(code: number) {
-    if (this.disposed) return;
+    if (this.disposed || !this.ptyId) return;
     this.ptyId = null;
+    this.imeGuard.dispose();
     this.resetSelection();
     this.programRunning = false;
     if (this.healthyTimer) clearTimeout(this.healthyTimer);
@@ -975,7 +1063,7 @@ export class TermSession {
     if (this.isSsh && code === 255) {
       const error = lastErrorLine(this.tail);
       this.lostBefore = true;
-      this.term.write("\r\n" + warn(`[connection lost${error ? `: ${error}` : ""}]`) + "\r\n");
+      this.display("\r\n" + warn(`[connection lost${error ? `: ${error}` : ""}]`) + "\r\n");
       // The host's reconnect schedule (shared by its tabs) decides when to retry.
       this.setState("reconnecting");
       if (this.hooks.onConnLost(error, uptime > HEALTHY_AFTER) === "failed") {
@@ -983,7 +1071,7 @@ export class TermSession {
       }
     } else {
       const what = this.isSsh ? "session closed" : "process exited";
-      this.term.write("\r\n");
+      this.display("\r\n");
       this.writeExitPrompt(`${what} with code ${code}`);
       this.setState("exited");
     }
@@ -992,7 +1080,7 @@ export class TermSession {
 
   private writeExitPrompt(reason: string) {
     const action = this.isSsh ? "reconnect" : "restart";
-    this.term.write(`[${reason} — press Enter to ${action}]\r\n`, () => this.term.scrollToBottom());
+    this.display(`[${reason} — press Enter to ${action}]\r\n`, () => this.term.scrollToBottom());
   }
 
   /** Reconnect / restart right away. */
@@ -1007,12 +1095,19 @@ export class TermSession {
       if (this.selection.profile?.editKeys && !this.selection.profile.copyKey && d !== "\x13" && !d.startsWith("\x1b[<")) {
         this.selection.invalidate();
       }
-      if (this.pendingPaste) {
-        this.pendingPaste.push(() => this.onInput(d));
-        return;
-      }
+      const paste = this.pendingPaste;
+      if (paste?.accepting) paste.accepting = false;
+      else if (this.deferInput(() => this.onInput(d), d.length)) return;
       if (d.includes("\r")) this.trackSubmit();
-      if (this.ptyId) void api.ptyWrite(this.ptyId, d).catch(() => {});
+      const sent = this.sendInput(d);
+      // An Enter queued behind a rejected paste could run a partial command.
+      if (paste) void sent.then((ok) => {
+        if (this.pendingPaste !== paste) return;
+        this.pendingPaste = null;
+        if (ok && paste.queue && this.hasInputFocus) {
+          for (const send of paste.queue) send();
+        }
+      });
     } else if (d === "\r") {
       if (this.state === "reconnecting") this.hooks.requestRetry();
       else this.retryNow();
@@ -1035,16 +1130,25 @@ export class TermSession {
     }
   }
 
-  /** The logical line under the cursor (joining soft-wrapped rows). */
-  private cursorLine(): string {
+  /** Inspect only complete logical lines inside a small window. A suffix
+   * of a long wrapped line must never be mistaken for a fresh prompt. */
+  private cursorLine(before = false): string {
     const b = this.term.buffer.active;
     let y = b.baseY + b.cursorY;
     const rows: string[] = [];
-    for (let line = b.getLine(y); line; line = b.getLine(--y)) {
-      rows.unshift(line.translateToString(true));
-      if (!line.isWrapped) break;
+    let remaining = 2048;
+    while (y >= 0 && rows.length < 16) {
+      const line = b.getLine(y--);
+      if (!line) break;
+      const end = before && !rows.length ? b.cursorX : line.length;
+      if (end > remaining) break;
+      const text = line.translateToString(!before, 0, end);
+      remaining -= text.length;
+      if (remaining < 0) break;
+      rows.push(text);
+      if (!line.isWrapped) return rows.reverse().join("");
     }
-    return rows.join("");
+    return "";
   }
 
   /** Enter at a shell prompt over ssh: remember which command started. */
@@ -1056,27 +1160,12 @@ export class TermSession {
     this.setCmd(parsed.name);
   }
 
-  /** The logical line before the cursor (joining soft-wrapped rows). */
-  private cursorBefore(): string {
-    const b = this.term.buffer.active;
-    let y = b.baseY + b.cursorY;
-    const cur = b.getLine(y);
-    if (!cur) return "";
-    const rows = [cur.translateToString(false, 0, b.cursorX)];
-    for (let line = cur; line.isWrapped && y > 0; ) {
-      line = b.getLine(--y)!;
-      if (!line) break;
-      rows.unshift(line.translateToString(false));
-    }
-    return rows.join("");
-  }
-
   private schedulePromptCheck() {
     if (this.promptTimer) clearTimeout(this.promptTimer);
     this.promptTimer = setTimeout(() => {
       const b = this.term.buffer.active;
       if (b.type !== "normal") return;
-      const before = this.cursorBefore();
+      const before = this.cursorLine(true);
       if (!this.isSsh) {
         const cwd = windowsPromptCwd(before);
         if (cwd) this.setWorkdir(cwd);
@@ -1102,12 +1191,23 @@ export class TermSession {
   /** xterm's onBinary: one char per byte (e.g. legacy mouse reports >= 0x80). */
   private onBinary(d: string) {
     if (this.replaying || !this.ptyId || (this.state !== "connected" && this.state !== "connecting")) return;
-    if (this.pendingPaste) {
-      this.pendingPaste.push(() => this.onBinary(d));
-      return;
+    this.imeGuard.flush();
+    if (this.deferInput(() => this.onBinary(d), d.length)) return;
+    this.sendInput(Array.from(d, (c) => c.charCodeAt(0) & 0xff));
+  }
+
+  private async sendInput(data: string | number[]) {
+    const id = this.ptyId;
+    if (!id) return false;
+    this.inputRevision++;
+    try {
+      if (typeof data === "string") await api.ptyWrite(id, data);
+      else await api.ptyWriteBinary(id, data);
+      return true;
+    } catch (e) {
+      if (this.ptyId === id && !this.disposed) this.hooks.notify(String(e));
+      return false;
     }
-    const bytes = Array.from(d, (c) => c.charCodeAt(0) & 0xff);
-    void api.ptyWriteBinary(this.ptyId, bytes).catch(() => {});
   }
 
   /** Window capture must defer only shortcuts targeting this terminal's input. */
@@ -1145,6 +1245,7 @@ export class TermSession {
       if (seq) {
         if (this.activeProfile) this.term.input(seq);
         else {
+          this.imeGuard.flush();
           this.term.scrollToBottom();
           this.onInput(seq);
         }

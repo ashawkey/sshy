@@ -132,7 +132,8 @@ export class ImeInputGuard {
   private seqBeforeKey = 0;
   private keyEventData: string | null = null;
   private seqBeforeInput = 0;
-  private timers = new Set<ReturnType<typeof setTimeout>>();
+  private pending: { data: string; composingEnd: boolean; timer: ReturnType<typeof setTimeout> }[] = [];
+  private composingEnd = false;
   private readonly emit: (data: string) => void;
   private readonly schedule: (fn: () => void) => ReturnType<typeof setTimeout>;
   private readonly cancel: (id: ReturnType<typeof setTimeout>) => void;
@@ -151,15 +152,38 @@ export class ImeInputGuard {
   onXtermData(data: string) {
     this.xtermSeq++;
     this.lastXtermData = data;
+    // An unrelated key or terminal reply must follow, not suppress, a lost
+    // commit. A textarea diff may deliver several pending commits together.
+    if (this.pending.length) this.flush(data);
+  }
+
+  get busy() {
+    return this.composing || this.pending.length > 0;
+  }
+
+  flush(delivered = "") {
+    if (!this.pending.length) return;
+    const match = this.pending.findIndex((p) => p.data === delivered || (p.composingEnd && delivered.endsWith(p.data)));
+    // If xterm delivered an earlier commit, later ones may still have their
+    // own timers pending. A single textarea diff can also cover the batch.
+    const batch = match < 0 && delivered && this.pending.map((p) => p.data).join("") === delivered;
+    const count = match < 0 ? this.pending.length : match + 1;
+    for (const [i, p] of this.pending.splice(0, count).entries()) {
+      this.cancel(p.timer);
+      if (!batch && i !== match) this.emit(p.data);
+    }
   }
 
   onCompositionStart() {
+    this.flush();
+    this.composingEnd = false;
     this.composing = true;
     this.keyEventData = null;
   }
 
   onCompositionEnd() {
     this.composing = false;
+    this.composingEnd = true;
   }
 
   onKeyUp() {
@@ -168,6 +192,7 @@ export class ImeInputGuard {
 
   /** Capture phase (before xterm's `_keyDown` / `_keyPress`). */
   beforeKey() {
+    this.composingEnd = false;
     this.seqBeforeKey = this.xtermSeq;
     this.keyEventData = null;
   }
@@ -187,12 +212,14 @@ export class ImeInputGuard {
   /** Bubble phase (after xterm's `_inputEvent`). */
   afterInput(ev: InputEventLike) {
     const data = ev.data;
+    const composingEnd = this.composingEnd;
+    this.composingEnd = false;
     if (ev.inputType !== "insertText" || !data || ev.isComposing || this.composing) {
       this.keyEventData = null;
       return;
     }
     // xterm's `_inputEvent` already delivered this event synchronously.
-    if (this.xtermSeq > this.seqBeforeInput) {
+    if (this.xtermSeq > this.seqBeforeInput && (this.lastXtermData === data || (composingEnd && this.lastXtermData.endsWith(data)))) {
       this.keyEventData = null;
       return;
     }
@@ -203,17 +230,17 @@ export class ImeInputGuard {
       return;
     }
     this.keyEventData = null;
-    const seqAtInput = this.xtermSeq;
-    const id = this.schedule(() => {
-      this.timers.delete(id);
-      if (this.composing || this.xtermSeq !== seqAtInput) return;
-      this.emit(data);
+    const timer = this.schedule(() => {
+      const next = this.pending.shift();
+      if (next) this.emit(next.data);
     });
-    this.timers.add(id);
+    this.pending.push({ data, composingEnd, timer });
   }
 
   dispose() {
-    for (const id of this.timers) this.cancel(id);
-    this.timers.clear();
+    for (const p of this.pending) this.cancel(p.timer);
+    this.pending = [];
+    this.composing = this.composingEnd = false;
+    this.keyEventData = null;
   }
 }

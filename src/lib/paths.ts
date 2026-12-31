@@ -15,8 +15,7 @@ function sepOf(p: string): string {
 export function resolveWorkdir(dir: string | null | undefined, home: string): string | null {
   if (!dir) return null;
   if (dir === "~") return home;
-  const m = /^~[\\/](.*)$/.exec(dir);
-  if (m) return joinPath(home, m[1]);
+  if (dir.startsWith("~/") || (isWindowsPath(home) && dir.startsWith("~\\"))) return joinPath(home, dir.slice(2));
   if (dir.startsWith("/") || isWindowsPath(dir)) return dir;
   return null;
 }
@@ -24,31 +23,38 @@ export function resolveWorkdir(dir: string | null | undefined, home: string): st
 export function joinPath(dir: string, name: string): string {
   if (!name) return dir;
   const sep = sepOf(dir);
-  return dir.endsWith("/") || dir.endsWith("\\") ? dir + name : dir + sep + name;
+  return dir.endsWith("/") || dir.endsWith(sep) ? dir + name : dir + sep + name;
 }
 
-function trimSep(p: string): string {
-  return p.length > 1 && !/^[A-Za-z]:[\\/]$/.test(p) ? p.replace(/[\\/]+$/, "") : p;
+function trimSep(p: string, windows = isWindowsPath(p)): string {
+  if (p.length <= 1 || /^[A-Za-z]:[\\/]$/.test(p)) return p;
+  return p.replace(windows ? /[\\/]+$/ : /\/+$/, "");
+}
+
+function lastSep(p: string, windows = isWindowsPath(p)): number {
+  return windows ? Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) : p.lastIndexOf("/");
 }
 
 /** `path` relative to `root` ("" for root itself), or null if outside. */
 export function relativeTo(root: string, path: string): string | null {
-  const r = trimSep(root);
-  const p = trimSep(path);
+  const windows = isWindowsPath(root);
+  const r = trimSep(windows ? root.replace(/\//g, "\\") : root);
+  const p = trimSep(windows ? path.replace(/\//g, "\\") : path, windows);
   if (p === r) return "";
-  const prefix = r.endsWith("/") || r.endsWith("\\") ? r : r + sepOf(r);
+  const sep = windows ? "\\" : "/";
+  const prefix = r.endsWith(sep) ? r : r + sep;
   return p.startsWith(prefix) ? p.slice(prefix.length) : null;
 }
 
 export function baseName(p: string): string {
   const t = trimSep(p);
-  const i = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));
+  const i = lastSep(t);
   return i >= 0 && i < t.length - 1 ? t.slice(i + 1) : t;
 }
 
 export function parentPath(p: string): string | null {
   const t = trimSep(p);
-  const i = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));
+  const i = lastSep(t);
   if (i < 0 || t === "/" || /^[A-Za-z]:[\\/]?$/.test(t)) return null;
   if (i === 0) return "/";
   const parent = t.slice(0, i);
@@ -119,9 +125,9 @@ export function dropFolderLabel(dir: string, root: string | null, home: string |
  * (e.g. `~/a/b/c` -> `{ prefix: "~/a/b", leaf: "/c" }`) so narrow UI never truncates the
  * target folder name.
  */
-export function splitDisplayPath(p: string): { prefix: string; leaf: string } {
-  const t = trimSep(p);
-  const i = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));
+export function splitDisplayPath(p: string, windows = isWindowsPath(p) || p.startsWith("~\\")): { prefix: string; leaf: string } {
+  const t = trimSep(p, windows);
+  const i = lastSep(t, windows);
   if (i <= 0 || /^[A-Za-z]:[\\/]?$/.test(t)) return { prefix: "", leaf: t };
   return { prefix: t.slice(0, i), leaf: t.slice(i) };
 }

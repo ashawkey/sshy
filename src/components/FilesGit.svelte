@@ -21,8 +21,9 @@
   // The checked folder differs from the one shown now.
   const stale = $derived(f.gitFor !== null && f.gitFor !== f.root);
 
-  function open(c: GitChange) {
-    openFile(host, c.path, undefined, c.status === "?" ? "file" : "changes");
+  function changes(c: GitChange) {
+    const staged = c.status === "?" || c.status === "U" ? undefined : c.staged;
+    app.files.openViewer({ host, path: c.path, tab: "changes", staged });
   }
 
   function menu(e: MouseEvent, c: GitChange) {
@@ -32,7 +33,7 @@
       y: e.clientY,
       title: c.rel,
       items: [
-        { id: "changes", label: "Show changes", icon: "git", run: () => openFile(host, c.path, undefined, "changes") },
+        { id: "changes", label: "Show changes", icon: "git", run: () => changes(c) },
         { id: "open", label: "Open file", icon: "eye", run: () => openFile(host, c.path) },
         { id: "history", label: "File history", icon: "history", run: () => openFile(host, c.path, undefined, "history") },
       ],
@@ -76,11 +77,11 @@
       {#each groups as grp (grp.key)}
         <div class="group">{grp.label} <span>{grp.items.length}</span></div>
         {#each grp.items as c (grp.key + c.path)}
-          {@const name = baseName(c.rel)}
-          <button class="row" onclick={() => open(c)} oncontextmenu={(e) => menu(e, c)} title={c.from ? `${c.from} → ${c.rel}` : c.rel}>
+          {@const name = baseName(c.path)}
+          <button class="row" onclick={() => c.status === "?" ? openFile(host, c.path) : changes(c)} oncontextmenu={(e) => menu(e, c)} title={c.from ? `${c.from} → ${c.rel}` : c.rel}>
             <Icon name={fileIcon(name, false)} size={13} />
             <span class="name" class:del={c.status === "D"}>{name}</span>
-            <span class="dir">{c.rel.slice(0, c.rel.length - name.length).replace(/\/$/, "")}</span>
+            <span class="dir">{c.rel.slice(0, Math.max(0, c.rel.length - name.length - 1))}</span>
             {#if c.added !== null && (c.added || c.removed)}
               <span class="num"><span class="add">+{c.added}</span> <span class="rem">−{c.removed}</span></span>
             {/if}

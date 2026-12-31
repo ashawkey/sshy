@@ -35,10 +35,11 @@ export interface TunnelStatus {
   since: number | null;
   retryAt: number | null;
   restarts: number;
+  revision: number;
 }
 
 export type PtyEvent =
-  | { type: "data"; data: string }
+  | { type: "data"; data: string; bytes?: number }
   | { type: "exit"; code: number }
   | { type: "foreground"; busy: boolean; name: string | null }
   | { type: "cwd"; path: string };
@@ -109,6 +110,7 @@ export interface SearchResult {
   files: { rel: string; path: string; matches: SearchMatch[] }[];
   total: number;
   reason: "limit" | "timeout" | "cancelled" | null;
+  warning?: string;
   tool: "rg" | "grep";
 }
 
@@ -170,25 +172,31 @@ export const files = {
     destDir: string,
     destName: string | null,
     onEvent: Channel<TransferEvent>,
-  ) => invoke<void>("files_transfer", { id, from, to, sources, destDir, destName, onEvent }),
+    approved: string[],
+  ) => invoke<void>("files_transfer", { id, from, to, sources, destDir, destName, onEvent, approved }),
   cancel: (id: string) => invoke<void>("files_cancel", { id }),
   find: (host: string, root: string) => invoke<{ paths: string[]; truncated: boolean }>("files_find", { host, root }),
   search: (host: string, root: string, opts: SearchOpts) => invoke<SearchResult>("files_search", { host, root, opts }),
+  cancelSearch: (host: string) => invoke<void>("files_cancel_search", { host }),
   gitStatus: (host: string, path: string) => invoke<GitStatus>("git_status", { host, path }),
-  gitDiff: (host: string, path: string, commit: string | null = null, repoPath: string | null = null) =>
-    invoke<GitDiff>("git_diff", { host, path, commit, repoPath }),
+  gitDiff: (host: string, path: string, commit: string | null = null, repoPath: string | null = null, staged?: boolean) =>
+    invoke<GitDiff>("git_diff", { host, path, commit, repoPath, staged }),
   gitLog: (host: string, path: string) => invoke<GitCommit[]>("git_log", { host, path }),
 };
 
 export const api = {
   platform: () => invoke<string>("platform"),
+  quitRequested: () => invoke<boolean>("quit_requested"),
   listHosts: () => invoke<HostEntry[]>("list_hosts"),
   sshConfigPath: () => invoke<string | null>("ssh_config_path"),
   openSshConfig: () => invoke<void>("open_ssh_config"),
 
   /** `cwd`: directory to start in (local path, or for ssh one read from the prompt). */
-  ptySpawn: (id: string, target: PtyTarget, cols: number, rows: number, cwd: string | null, onEvent: Channel<PtyEvent>) =>
-    invoke<void>("pty_spawn", { id, target, cols, rows, cwd, onEvent }),
+  ptySpawn: async (id: string, target: PtyTarget, cols: number, rows: number, cwd: string | null, onEvent: Channel<PtyEvent>) => {
+    await invoke<void>("pty_reserve", { id });
+    await invoke<void>("pty_spawn", { id, target, cols, rows, cwd, onEvent });
+  },
+  ptyAck: (id: string, bytes: number) => invoke<void>("pty_ack", { id, bytes }),
   ptyWrite: (id: string, data: string) => invoke<void>("pty_write", { id, data }),
   ptyWriteBinary: (id: string, data: number[]) => invoke<void>("pty_write_binary", { id, data }),
   ptyResize: (id: string, cols: number, rows: number) => invoke<void>("pty_resize", { id, cols, rows }),

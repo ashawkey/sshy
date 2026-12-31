@@ -4,7 +4,7 @@
   import Icon from "./Icon.svelte";
   import TabStrip from "./TabStrip.svelte";
 
-  const running = $derived(Object.values(app.statuses).filter((s) => s.state === "running").length);
+  const running = $derived(app.tunnels.filter((t) => t.enabled && app.statuses[t.id]?.state === "running").length);
   const troubled = $derived(
     app.tunnels.some((t) => t.enabled && ["retrying", "error"].includes(app.statuses[t.id]?.state ?? "")),
   );

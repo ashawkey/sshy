@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { tick } from "svelte";
-
   /** Highlighted HTML per line. */
-  let { lines, wrap = false, line = null, showNumbers = true }: { lines: string[]; wrap?: boolean; line?: number | null; showNumbers?: boolean } = $props();
+  let { lines, wrap = false, jump, showNumbers = true }: {
+    lines: string[]; wrap?: boolean; jump: { line: number } | null; showNumbers?: boolean;
+  } = $props();
 
   const CHUNK = 200;
   const chunks = $derived.by(() => {
@@ -24,17 +24,15 @@
 
   // Jump to (and flash) a line.
   $effect(() => {
-    const n = line;
     void chunks;
-    if (!n || !el) return;
-    void tick().then(() => {
-      const row = el?.querySelector<HTMLElement>(`.l[data-line="${n}"]`);
-      if (!row) return;
-      row.scrollIntoView({ block: "center" });
-      row.classList.remove("flash");
-      void row.offsetWidth;
-      row.classList.add("flash");
-    });
+    if (!jump || !el) return;
+    const row = el.querySelector<HTMLElement>(`.l[data-line="${jump.line}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "center" });
+    row.classList.remove("flash");
+    void row.offsetWidth;
+    row.classList.add("flash");
+    return () => row.classList.remove("flash");
   });
 </script>
 

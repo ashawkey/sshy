@@ -24,7 +24,7 @@
     }
     const active = app.activeTab;
     // A tab can join another tab of the same host, not itself.
-    if (active && active.id !== tabId) {
+    if (active && active.id !== tabId && !app.files.viewer) {
       for (const id of listPanes(active.layout)) {
         const el = document.querySelector<HTMLElement>(`[data-pane="${id}"]`);
         const r = el?.getBoundingClientRect();
@@ -64,8 +64,8 @@
       }
       app.tabDrag = { tabId, x: me.clientX, y: me.clientY, ...hitTest(tabId, me.clientX, me.clientY) };
     };
-    const onUp = () => {
-      const drag = app.tabDrag;
+    const onUp = (event: PointerEvent) => {
+      const drag = event.type === "pointerup" ? app.tabDrag : null;
       app.tabDrag = null;
       cleanup();
       if (!active) return;

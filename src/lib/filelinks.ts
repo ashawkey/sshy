@@ -113,7 +113,7 @@ export function normalizePath(p: string): string {
   if (isWindowsPath(p)) return normalizeWindows(p);
   if (p === "~") return "~";
   if (p.startsWith("~/") || p.startsWith("~\\")) {
-    const rest = p.slice(2).replace(/\\/g, "/");
+    const rest = p.startsWith("~\\") ? p.slice(2).replace(/\\/g, "/") : p.slice(2);
     const parts: string[] = [];
     let escaped = false;
     for (const seg of rest.split("/")) {
@@ -186,14 +186,12 @@ function normalizeWindows(p: string): string {
  */
 export function resolveFileCandidates(rawPath: string, workdir: string | null, home: string | null): string[] {
   if (!rawPath || isRootOnly(rawPath)) return [];
-  const win = isWindowsPath(rawPath) || (workdir ? isWindowsPath(workdir) : false);
-
   const expandHome = (p: string): string => {
     if (!home) return p;
     if (p === "~") return home;
     if (p.startsWith("~/") || p.startsWith("~\\")) {
       const sep = isWindowsPath(home) ? "\\" : "/";
-      const base = home.endsWith("/") || home.endsWith("\\") ? home : home + sep;
+      const base = home.endsWith("/") || home.endsWith(sep) ? home : home + sep;
       return base + p.slice(2);
     }
     return p;
@@ -208,8 +206,8 @@ export function resolveFileCandidates(rawPath: string, workdir: string | null, h
     } else {
       if (!workdir) return null;
       const base = expandHome(workdir);
-      const sep = win ? "\\" : "/";
-      const cleanBase = base.endsWith("/") || base.endsWith("\\") ? base : base + sep;
+      const sep = isWindowsPath(base) ? "\\" : "/";
+      const cleanBase = base.endsWith("/") || base.endsWith(sep) ? base : base + sep;
       joined = cleanBase + rp;
     }
     const norm = normalizePath(joined);
@@ -458,7 +456,7 @@ export function findFileCandidates(line: string, windows = false): FileCandidate
       sliceVal = unwrapped.slice(eq + 1);
     } else {
       const hostColon = /^[^/\\]+:([~/].+)$/.exec(unwrapped);
-      if (hostColon) {
+      if (hostColon && !isWindowsPath(unwrapped)) {
         sliceOff += unwrapped.length - hostColon[1].length;
         sliceVal = hostColon[1];
       }
@@ -477,6 +475,11 @@ export function findFileCandidates(line: string, windows = false): FileCandidate
 
 // ------------------------------------------------------------ stat cache
 
+const STAT_BATCH = 64; // files_stat_many limit
+
+type StatResult = FileStat | null | undefined;
+type StatWaiter = (stat: StatResult) => void;
+
 interface CacheEntry {
   stat: FileStat | null;
   at: number;
@@ -488,7 +491,8 @@ interface CacheEntry {
  */
 export class FileStatCache {
   private entries = new Map<string, CacheEntry>();
-  private inflight = new Map<string, Promise<FileStat | null | undefined>>();
+  // Includes the active batch. Replacing this map starts a new cache epoch.
+  private pending = new Map<string, StatWaiter[]>();
   private failedAt = -Infinity;
   private readonly statMany: (paths: string[]) => Promise<(FileStat | null)[]>;
   private readonly ttl: number;
@@ -531,71 +535,56 @@ export class FileStatCache {
    */
   async resolve(paths: string[]): Promise<(FileStat | null)[] | null> {
     if (!paths.length) return [];
-    const results = new Map<string, FileStat | null>();
-    const pending: Promise<void>[] = [];
-    const toFetch: string[] = [];
-    const seenFetch = new Set<string>();
+    const pending = this.pending;
+    const idle = !pending.size;
+    const results = paths.map((path) => {
+      const cached = this.peek(path);
+      if (cached !== undefined || this.isBackedOff()) return cached;
+      return new Promise<StatResult>((resolve) => {
+        const waiters = pending.get(path);
+        if (waiters) waiters.push(resolve);
+        else pending.set(path, [resolve]);
+      });
+    });
+    if (idle && pending.size) void this.drain(pending);
+    const stats = await Promise.all(results);
+    return pending === this.pending && stats.every((s) => s !== undefined) ? stats : null;
+  }
 
-    for (const p of paths) {
-      const cached = this.peek(p);
-      if (cached !== undefined) {
-        results.set(p, cached);
-        continue;
+  /** One connection attempt at a time. A failure also settles all queued hovers. */
+  private async drain(pending: Map<string, StatWaiter[]>) {
+    while (pending.size) {
+      const batch: string[] = [];
+      for (const path of pending.keys()) {
+        batch.push(path);
+        if (batch.length === STAT_BATCH) break;
       }
-      const existing = this.inflight.get(p);
-      if (existing) {
-        pending.push(
-          existing.then((st) => {
-            if (st !== undefined) results.set(p, st);
-          }),
-        );
-        continue;
+      let stats: (FileStat | null)[];
+      try {
+        stats = await this.statMany(batch);
+        if (stats.length !== batch.length) throw new Error("Incomplete stat batch");
+      } catch {
+        if (pending !== this.pending) return;
+        this.failedAt = this.now();
+        this.cancelPending();
+        return;
       }
-      if (!seenFetch.has(p)) {
-        seenFetch.add(p);
-        toFetch.push(p);
+      if (pending !== this.pending) return;
+      const at = this.now();
+      for (let i = 0; i < batch.length; i++) {
+        const path = batch[i];
+        this.put(path, stats[i], at);
+        for (const resolve of pending.get(path)!) resolve(stats[i]);
+        pending.delete(path);
       }
     }
+  }
 
-    if (toFetch.length > 0) {
-      if (this.isBackedOff()) return null;
-      const batchPromise = this.statMany(toFetch)
-        .then((stats) => {
-          const t = this.now();
-          const map = new Map<string, FileStat | null>();
-          for (let i = 0; i < toFetch.length; i++) {
-            const st = stats[i] ?? null;
-            this.put(toFetch[i], st, t);
-            map.set(toFetch[i], st);
-          }
-          return map;
-        })
-        .catch(() => {
-          this.failedAt = this.now();
-          return null;
-        });
-
-      for (const p of toFetch) {
-        const perPath = batchPromise.then((m) => (m ? (m.get(p) ?? null) : undefined));
-        this.inflight.set(p, perPath);
-        perPath.finally(() => {
-          if (this.inflight.get(p) === perPath) this.inflight.delete(p);
-        });
-      }
-
-      const fetched = await batchPromise;
-      if (fetched === null) return null;
-      for (const [k, v] of fetched) results.set(k, v);
+  private cancelPending() {
+    for (const waiters of this.pending.values()) {
+      for (const resolve of waiters) resolve(undefined);
     }
-
-    if (pending.length > 0) await Promise.all(pending);
-
-    const out: (FileStat | null)[] = [];
-    for (const p of paths) {
-      if (!results.has(p)) return null;
-      out.push(results.get(p)!);
-    }
-    return out;
+    this.pending.clear();
   }
 
   private put(path: string, stat: FileStat | null, at: number) {
@@ -611,6 +600,8 @@ export class FileStatCache {
   }
 
   clear() {
+    this.cancelPending();
+    this.pending = new Map();
     this.entries.clear();
     this.failedAt = -Infinity;
   }

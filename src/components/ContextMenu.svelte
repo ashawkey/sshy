@@ -147,7 +147,7 @@
   function close(refocus = false) {
     const id = "termId" in menu ? menu.termId : null;
     app.closeContextMenu();
-    if (refocus && id) app.sessions.get(id)?.focus();
+    if (refocus && id) app.restoreFocus();
   }
 
   function invoke(entry: ActionEntry) {

@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { app, LOCAL } from "../lib/app.svelte";
   import { files as api, type GitCommit, type GitDiff, type Preview } from "../lib/api";
   import { errText } from "../lib/files.svelte";
   import { csvDelimiter, formatSize, formatTime, isMarkdown, isNotebook, languageFor } from "../lib/filetype";
   import { parseCsv } from "../lib/csv";
+  import { normalizePath } from "../lib/filelinks";
   import { baseName, joinPath, parentPath, tildePath } from "../lib/paths";
   import { copyText, download, openWithSystem, reveal } from "../lib/fileActions";
-  import { clearMatches, findRanges, paintMatches, scrollToRange } from "../lib/find";
+  import { clearMatches, diffRanges, findRanges, MAX_FIND_MATCHES, paintMatches, scrollToRange } from "../lib/find";
   import Icon from "./Icon.svelte";
   import CodeView from "./CodeView.svelte";
   import DiffView from "./DiffView.svelte";
@@ -24,10 +25,14 @@
 
   /** Media above these sizes are not loaded into the webview. */
   const MAX_IMAGE = 32 * 1024 * 1024;
+  const MAX_IMAGE_BYTES_PER_DOCUMENT = 64 * 1024 * 1024;
+  const MAX_IMAGE_PATHS = 128;
+  const IMAGE_CONCURRENCY = 3;
   const MAX_MEDIA = 160 * 1024 * 1024;
   const MAX_NOTEBOOK = 32 * 1024 * 1024;
 
-  let hl = $state<Hl | null>(null);
+  let hl = $state.raw<Hl | null>(null);
+  let hlFailed = $state(false);
   let preview = $state<Preview | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
@@ -47,6 +52,7 @@
   let diffLoading = $state(false);
   let log = $state<GitCommit[] | null>(null);
   let logError = $state<string | null>(null);
+  let logLoading = $state(false);
   let commit = $state<GitCommit | null>(null);
   let commitDiff = $state<GitDiff | null>(null);
   let commitError = $state<string | null>(null);
@@ -61,12 +67,16 @@
   const rendered = $derived(markdown || notebook || delim !== null);
   const text = $derived(fullText ?? preview?.text ?? "");
   const lang = $derived(languageFor(name));
-  const lines = $derived(hl && preview?.kind === "text" && (tab === "source" || !rendered) ? hl.splitHighlightedLines(hl.highlight(text, lang)) : []);
+  const lines = $derived.by(() => {
+    if (hl) return hl.splitHighlightedLines(hl.highlight(text, lang));
+    // The lazy chunk failed: CodeView expects HTML even for plain text.
+    return text.replace(/\n$/, "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").split("\n");
+  });
   const table = $derived(delim && preview?.kind === "text" ? parseCsv(text, delim, 2000) : null);
 
   const renderedHtml = $derived.by(() => {
     if (!hl || preview?.kind !== "text" || tab !== "file") return "";
-    const allow = (src: string) => /^(data:image\/|https?:)/i.test(src) ? false : !/^[a-z]+:/i.test(src);
+    const allow = (src: string) => !/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(src);
     try {
       if (markdown) return hl.renderMarkdown(text, allow);
       if (notebook) return hl.renderNotebook(text, allow);
@@ -101,12 +111,13 @@
     diffLoading = false;
     log = null;
     logError = null;
+    logLoading = false;
     commit = null;
     commitDiff = null;
+    loadActiveGitTab();
     try {
-      const [pr, mod] = await Promise.all([api.read(host, p, wantTail), hl ? Promise.resolve(hl) : import("../lib/highlight")]);
+      const pr = await api.read(host, p, wantTail);
       if (disposed || seq !== loadSeq || p !== path) return;
-      hl = mod;
       if (opts.keepPreview) {
         fullText = null;
         mediaError = null;
@@ -120,7 +131,7 @@
       if (pr.kind !== "text" && pr.kind !== "binary") void loadMedia(pr, seq);
       if (pr.tail) {
         void tick().then(() => {
-          if (bodyEl && seq === loadSeq && p === path) bodyEl.scrollTop = bodyEl.scrollHeight;
+          if (bodyEl && seq === loadSeq && p === path && (tab === "file" || tab === "source")) bodyEl.scrollTop = bodyEl.scrollHeight;
         });
       }
     } catch (e) {
@@ -128,7 +139,9 @@
     } finally {
       if (!disposed && seq === loadSeq && p === path) loading = false;
     }
-    if (disposed || seq !== loadSeq) return;
+  }
+
+  function loadActiveGitTab() {
     if (tab === "changes") void loadDiff();
     if (tab === "history") void loadLog();
   }
@@ -138,7 +151,7 @@
   }
 
   function toggleTail() {
-    gotoLine = null;
+    jump = null;
     void load({ keepPreview: true, tail: !tailMode });
   }
 
@@ -170,7 +183,7 @@
     diffLoading = true;
     diffError = null;
     try {
-      const d = await api.gitDiff(host, p);
+      const d = await api.gitDiff(host, p, null, null, v.staged);
       if (!disposed && seq === diffSeq && p === path) diff = d;
     } catch (e) {
       if (!disposed && seq === diffSeq && p === path) diffError = errText(e);
@@ -180,7 +193,8 @@
   }
 
   async function loadLog() {
-    if (log) return;
+    if (log || logLoading) return;
+    logLoading = true;
     const p = path;
     const seq = ++logSeq;
     logError = null;
@@ -189,6 +203,8 @@
       if (!disposed && seq === logSeq && p === path) log = l;
     } catch (e) {
       if (!disposed && seq === logSeq && p === path) logError = errText(e);
+    } finally {
+      if (!disposed && seq === logSeq) logLoading = false;
     }
   }
 
@@ -211,54 +227,119 @@
   function setTab(t: Tab) {
     tab = t;
     closeFind();
-    if (t === "changes") void loadDiff();
-    if (t === "history") void loadLog();
+    loadActiveGitTab();
   }
 
-  // (Re)load when the viewed file changes.
+  // Consume each open request once, including another jump within the same file.
   let loadedFor = "";
   $effect(() => {
-    const key = `${host}\0${path}`;
-    if (key === loadedFor) return;
-    loadedFor = key;
-    tailMode = false;
-    gotoLine = null;
-    tab = v.tab ?? (v.line && rendered ? "source" : "file");
-    void load();
-  });
-  $effect(() => {
-    if (v.tab && v.tab !== tab) setTab(v.tab);
+    const request = v;
+    untrack(() => {
+      const key = `${host}\0${path}\0${request.staged ?? "head"}`;
+      jump = request.line == null ? null : { line: request.line };
+      tab = jump ? (rendered ? "source" : "file") : request.tab ?? "file";
+      if (key !== loadedFor || jump) bodyEl?.scrollTo(0, 0);
+      if (key !== loadedFor || (tailMode && (jump || tab === "file"))) {
+        loadedFor = key;
+        void load({ tail: false });
+      } else loadActiveGitTab();
+    });
   });
 
-  // Markdown images: load local files next to the document as blobs.
+  function decode(s: string) {
+    try { return decodeURIComponent(s); } catch { return s; }
+  }
+
+  // Already-issued reads still occupy slots after navigation; only the current
+  // document can start more work or retain blob URLs.
+  let reading = 0;
+  let pumpImages: (() => void) | undefined;
   $effect(() => {
-    void renderedHtml;
     const el = mdEl;
-    if (!el) return;
+    if (!el || !renderedHtml) return;
     const dir = parentPath(path);
-    const localBlobs: string[] = [];
+    const sourceHost = host;
+    const urls = new Map<string, string | null>();
+    const waiting = new Map<string, HTMLImageElement[]>();
+    const queue: string[] = [];
+    let remaining = MAX_IMAGE_BYTES_PER_DOCUMENT;
     let cancelled = false;
-    void tick().then(() => {
-      if (cancelled) return;
-      for (const img of el.querySelectorAll<HTMLImageElement>("img[data-src]")) {
-        const src = img.dataset.src!;
-        const abs = src.startsWith("/") ? src : dir ? joinPath(dir, src.replace(/^\.\//, "")) : src;
-        void api
-          .raw(host, decodeURI(abs), MAX_IMAGE)
-          .then((buf) => {
-            if (cancelled) return;
-            const ext = src.split(".").pop()?.toLowerCase();
-            const url = URL.createObjectURL(new Blob([buf], { type: ext === "svg" ? "image/svg+xml" : "" }));
-            localBlobs.push(url);
-            img.src = url;
-          })
-          .catch(() => !cancelled && img.replaceWith(Object.assign(document.createElement("span"), { className: "md-alt", textContent: img.alt || src })));
+
+    function show(img: HTMLImageElement, url: string | null) {
+      if (url) img.src = url;
+      else img.replaceWith(Object.assign(document.createElement("span"), { className: "md-alt", textContent: img.alt || img.dataset.src }));
+    }
+    async function read(src: string) {
+      reading++;
+      let url = null;
+      try {
+        const buf = await api.raw(sourceHost, src, Math.min(remaining, MAX_IMAGE));
+        if (!cancelled && buf.byteLength <= remaining) {
+          remaining -= buf.byteLength;
+          const type = /\.svg$/i.test(src) ? "image/svg+xml" : "";
+          url = URL.createObjectURL(new Blob([buf], { type }));
+        }
+      } catch { /* unavailable or over budget: show alt text */ }
+      if (!cancelled) {
+        urls.set(src, url);
+        for (const img of waiting.get(src)!) show(img, url);
+        waiting.delete(src);
       }
-    });
+      reading--;
+      pumpImages?.();
+    }
+    pumpImages = () => {
+      while (queue.length && reading < IMAGE_CONCURRENCY) {
+        const src = queue.shift()!;
+        if (remaining) void read(src);
+        else {
+          for (const img of waiting.get(src)!) show(img, null);
+          waiting.delete(src);
+        }
+      }
+    };
+    const observer = new IntersectionObserver((entries) => {
+      if (cancelled) return;
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target as HTMLImageElement;
+        observer.unobserve(img);
+        const file = decode(img.dataset.src!.split("#")[0]);
+        const src = normalizePath(dir && !file.startsWith("/") ? joinPath(dir, file) : file);
+        const url = urls.get(src);
+        if (url !== undefined) show(img, url);
+        else if (waiting.has(src)) waiting.get(src)!.push(img);
+        else if (!remaining || urls.size + waiting.size >= MAX_IMAGE_PATHS) show(img, null);
+        else {
+          waiting.set(src, [img]);
+          queue.push(src);
+        }
+      }
+      pumpImages?.();
+    }, { root: bodyEl, rootMargin: "300px" });
+    for (const img of el.querySelectorAll("img[data-src]")) observer.observe(img);
     return () => {
       cancelled = true;
-      for (const u of localBlobs) URL.revokeObjectURL(u);
+      pumpImages = undefined;
+      observer.disconnect();
+      waiting.clear();
+      for (const url of urls.values()) if (url) URL.revokeObjectURL(url);
     };
+  });
+
+  function scrollToHeading(fragment: string) {
+    const id = CSS.escape(decode(fragment));
+    mdEl?.querySelector(`[id="${id}"]`)?.scrollIntoView({ block: "start" });
+  }
+
+  let anchor = $state.raw<{ request: typeof v; fragment: string } | null>(null);
+  $effect(() => {
+    if (!anchor) return;
+    if (anchor.request === v) {
+      if (!mdEl || loading || !renderedHtml) return;
+      scrollToHeading(anchor.fragment);
+    }
+    anchor = null;
   });
 
   function onRenderedClick(e: MouseEvent) {
@@ -267,13 +348,14 @@
     e.preventDefault();
     if (a.dataset.external !== undefined) {
       const href = a.getAttribute("href") ?? "";
-      if (href.startsWith("#")) {
-        const target = mdEl?.querySelector(`[id="${CSS.escape(decodeURIComponent(href.slice(1)))}"]`);
-        target?.scrollIntoView({ block: "start" });
-      } else void openUrl(href).catch(() => {});
+      if (href.startsWith("#")) scrollToHeading(href.slice(1));
+      else void openUrl(href).catch(() => {});
     } else if (a.dataset.rel) {
       const dir = parentPath(path);
-      if (dir) app.files.openViewer({ host, path: joinPath(dir, decodeURI(a.dataset.rel).replace(/^\.\//, "")) });
+      if (!dir) return;
+      const [file, fragment] = a.dataset.rel.split("#", 2);
+      app.files.openViewer({ host, path: normalizePath(joinPath(dir, decode(file))) });
+      if (fragment) anchor = { request: app.files.viewer!, fragment };
     }
   }
 
@@ -285,8 +367,14 @@
   let ranges: Range[] = [];
   let current = $state(0);
   let count = $state(0);
-  let gotoLine = $state<number | null>(null);
+  let jump = $state.raw<{ line: number } | null>(null);
   const LINE_RE = /^:(\d+)$/;
+  let diffView = $state<ReturnType<typeof DiffView>>();
+  const query = $derived(findOpen && !LINE_RE.test(findQuery.trim()) ? findQuery : "");
+  // Refresh/commit changes clear the data before Svelte unbinds the old view.
+  const activeDiff = $derived(tab === "changes" ? diff : tab === "history" ? commitDiff : null);
+  const hits = $derived(query && activeDiff ? diffView?.find(query) ?? null : null);
+  const targetRow = $derived(hits?.[current]?.row);
 
   function openFind() {
     findOpen = true;
@@ -298,36 +386,65 @@
   function closeFind() {
     if (!findOpen) return;
     findOpen = false;
-    clearMatches();
-    ranges = [];
-    count = 0;
     rootEl?.focus();
   }
-  function runFind() {
-    const q = findQuery;
-    const m = LINE_RE.exec(q.trim());
-    if (m) {
+
+  // Mount the first result of a new virtual search before measuring its range.
+  $effect.pre(() => {
+    if (hits) current = 0;
+  });
+
+  // The rendered subtree can change independently (refresh, lazy highlights,
+  // expanded diff gaps, commit selection). Observe it only during a text find.
+  $effect(() => {
+    const el = bodyEl;
+    const q = query;
+    if (!el || !q) return;
+    const matches = hits;
+    let revealFirst = true;
+    const rebuild = () => {
+      if (matches) {
+        // Mounting chunks changes the available ranges, not the search results.
+        ranges = diffRanges(el, matches);
+      } else {
+        ranges = findRanges(el, q);
+        current = 0;
+      }
+      count = ranges.length;
+      paintMatches(ranges, current);
+      // A just-loaded diff may still be mounting the target. Once revealed,
+      // don't undo manual scrolling or navigation to a line or heading.
+      if (revealFirst && (!matches || ranges[0])) {
+        revealFirst = false;
+        if (ranges[0]) scrollToRange(ranges[0]);
+      }
+    };
+    untrack(rebuild);
+    const observer = new MutationObserver(rebuild);
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
       clearMatches();
+      ranges = [];
       count = 0;
-      return;
-    }
-    ranges = bodyEl ? findRanges(bodyEl, q) : [];
-    count = ranges.length;
-    current = 0;
-    paintMatches(ranges, current);
-    if (ranges[0]) scrollToRange(ranges[0]);
-  }
-  function step(d: number) {
+    };
+  });
+
+  async function step(d: number) {
     const m = LINE_RE.exec(findQuery.trim());
     if (m) {
-      gotoLine = Number(m[1]);
-      if (tab !== "file" && tab !== "source") tab = "file";
+      jump = { line: Number(m[1]) };
+      tab = rendered ? "source" : "file";
+      bodyEl?.scrollTo(0, 0);
+      if (tailMode) void load({ tail: false });
       return;
     }
-    if (!ranges.length) return;
-    current = (current + d + ranges.length) % ranges.length;
+    if (!count) return;
+    current = (current + d + count) % count;
+    // Allow the target chunk to mount and its ranges to be rebuilt first.
+    if (hits) await tick();
     paintMatches(ranges, current);
-    scrollToRange(ranges[current]);
+    if (ranges[current]) scrollToRange(ranges[current]);
   }
   function onFindKey(e: KeyboardEvent) {
     if (e.key === "Enter") {
@@ -366,6 +483,10 @@
 
   onMount(() => {
     rootEl?.focus();
+    void import("../lib/highlight").then(
+      (mod) => { if (!disposed) hl = mod; },
+      () => { if (!disposed) hlFailed = true; },
+    );
     return () => {
       disposed = true;
       revokeBlob();
@@ -373,9 +494,8 @@
     };
   });
 
-  const line = $derived(gotoLine ?? v.line ?? null);
   const findLabel = $derived(
-    LINE_RE.test(findQuery.trim()) ? "Enter to go" : findQuery ? (count ? `${current + 1}/${count}${count >= 5000 ? "+" : ""}` : "0") : "",
+    LINE_RE.test(findQuery.trim()) ? "Enter to go" : findQuery ? (count ? `${current + 1}/${count}${count >= MAX_FIND_MATCHES ? "+" : ""}` : "0") : "",
   );
   const crumbs = $derived(tildePath(parentPath(path) ?? "", hf.home));
 </script>
@@ -392,7 +512,7 @@
       {#if rendered && preview?.kind === "text"}
         <button class="tab" class:active={tab === "source"} onclick={() => setTab("source")}>Source</button>
       {/if}
-      <button class="tab" class:active={tab === "changes"} onclick={() => setTab("changes")} title="Changes against HEAD (runs git)">Changes</button>
+      <button class="tab" class:active={tab === "changes"} onclick={() => setTab("changes")} title={v.staged === undefined ? "Changes against HEAD (runs git)" : v.staged ? "Staged changes" : "Unstaged changes"}>Changes</button>
       <button class="tab" class:active={tab === "history"} onclick={() => setTab("history")} title="Commits touching this file (runs git)">History</button>
     </div>
     <div class="acts">
@@ -419,7 +539,7 @@
   {#if findOpen}
     <div class="findbar">
       <Icon name="search" size={13} />
-      <input bind:this={findInput} bind:value={findQuery} oninput={runFind} onkeydown={onFindKey} placeholder="Find, or :line" spellcheck="false" />
+      <input bind:this={findInput} bind:value={findQuery} onkeydown={onFindKey} placeholder="Find, or :line" spellcheck="false" />
       <span class="cnt">{findLabel}</span>
       <button class="icon-btn sm" aria-label="Previous" onclick={() => step(-1)}><Icon name="arrowUp" size={13} /></button>
       <button class="icon-btn sm" aria-label="Next" onclick={() => step(1)}><Icon name="arrowDown" size={13} /></button>
@@ -443,7 +563,9 @@
               <button class="link" onclick={() => void openWithSystem(host, path)}>Open with default app</button>
             </div>
           {/if}
-          {#if tab === "file" && (markdown || notebook)}
+          {#if !hl && !hlFailed}
+            <div class="msg">Loading…</div>
+          {:else if hl && tab === "file" && (markdown || notebook)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="rendered" class:nb={notebook} bind:this={mdEl} onclick={onRenderedClick}>{@html renderedHtml}</div>
           {:else if tab === "file" && table}
@@ -461,7 +583,10 @@
           {:else if !text}
             <div class="msg">Empty file</div>
           {:else}
-            <CodeView {lines} {wrap} line={preview.tail ? null : line} showNumbers={!preview.tail} />
+            {#if jump && !loading && (jump.line < 1 || jump.line > lines.length)}
+              <div class="banner no-find">Line {jump.line} is not in this preview.</div>
+            {/if}
+            <CodeView {lines} {wrap} jump={preview.tail ? null : jump} showNumbers={!preview.tail} />
           {/if}
         {:else if preview.kind === "binary"}
           <div class="msg">
@@ -493,17 +618,17 @@
         <div class="msg">Running git…</div>
       {:else if diffError}
         <div class="msg error">{diffError}</div>
-      {:else if diff && hl}
+      {:else if diff}
         {#if diff.binary}
           <div class="msg">Binary file changed</div>
         {:else if diff.tooLarge}
           <div class="msg">Too large to compare (over 512 KB)</div>
         {:else if diff.status === "unchanged"}
-          <div class="msg">No changes against HEAD</div>
+          <div class="msg">{v.staged === undefined ? "No changes against HEAD" : "No changes"}</div>
         {:else}
           {#if diff.status === "untracked"}<div class="banner no-find">Untracked file — not in HEAD</div>{/if}
-          {#if diff.status === "deleted"}<div class="banner no-find">Deleted in the working tree</div>{/if}
-          <DiffView old={diff.old} new={diff.new} {lang} {hl} {split} />
+          {#if diff.status === "deleted"}<div class="banner no-find">{v.staged ? "Staged deletion" : "Deleted in the working tree"}</div>{/if}
+          <DiffView old={diff.old} new={diff.new} {lang} {hl} {split} bind:this={diffView} {targetRow} />
         {/if}
       {/if}
     {:else if tab === "history"}
@@ -529,14 +654,14 @@
               <div class="msg">Select a commit to see what it changed</div>
             {:else if commitError}
               <div class="msg error">{commitError}</div>
-            {:else if !commitDiff || !hl}
+            {:else if !commitDiff}
               <div class="msg">Loading…</div>
             {:else if commitDiff.binary}
               <div class="msg">Binary file changed</div>
             {:else if commitDiff.tooLarge}
               <div class="msg">Too large to compare (over 512 KB)</div>
             {:else}
-              <DiffView old={commitDiff.old} new={commitDiff.new} {lang} {hl} {split} />
+              <DiffView old={commitDiff.old} new={commitDiff.new} {lang} {hl} {split} bind:this={diffView} {targetRow} />
             {/if}
           </div>
         </div>

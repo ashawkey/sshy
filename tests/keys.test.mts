@@ -179,6 +179,46 @@ const imeCases: [string, () => string[]][] = [
     },
   ],
   [
+    "a terminal reply and a later key follow the missing commit, not suppress it",
+    () => {
+      const { g, sent, flush } = makeGuard();
+      for (const key of ["\x1b[1;2R", "x"]) {
+        g.beforeInput(); g.afterInput({ inputType: "insertText", data: "？", isComposing: false });
+        g.onXtermData(key);
+        sent.push(key);
+      }
+      flush();
+      return sent;
+    },
+  ],
+  [
+    "one deferred delivery does not cancel both pending commits",
+    () => {
+      const { g, sent, flush } = makeGuard();
+      for (const data of ["（", "）"]) {
+        g.beforeInput(); g.afterInput({ inputType: "insertText", data, isComposing: false });
+      }
+      g.onXtermData("）");
+      flush();
+      return sent;
+    },
+  ],
+  [
+    "a deferred first commit leaves the next commit pending",
+    () => {
+      const { g, sent, flush } = makeGuard();
+      for (const data of ["（", "）"]) {
+        g.beforeInput(); g.afterInput({ inputType: "insertText", data, isComposing: false });
+      }
+      g.onXtermData("（");
+      sent.push("（");
+      g.onXtermData("）");
+      sent.push("）");
+      flush();
+      return sent;
+    },
+  ],
+  [
     "dispose cancels pending fallback timer",
     () => {
       const { g, sent, flush } = makeGuard();
@@ -200,6 +240,9 @@ const expectedIme: string[][] = [
   [],
   [],
   [],
+  ["？", "\x1b[1;2R", "？", "x"],
+  ["（"],
+  ["（", "）"],
   [],
 ];
 

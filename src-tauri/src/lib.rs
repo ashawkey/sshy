@@ -5,7 +5,7 @@ mod tunnels;
 
 use pty::{PtyEvent, PtyManager, Target};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{
     ipc::Channel,
@@ -20,9 +20,13 @@ use tunnels::{TunnelDef, TunnelManager, TunnelsSnapshot};
 // ssh config
 // ---------------------------------------------------------------------------
 
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
-fn list_hosts() -> Vec<sshconfig::HostEntry> {
-    sshconfig::list_hosts()
+async fn list_hosts() -> Result<Vec<sshconfig::HostEntry>, String> {
+    blocking(|| Ok(sshconfig::list_hosts())).await
 }
 
 #[tauri::command]
@@ -54,8 +58,15 @@ fn platform() -> &'static str {
 // pty
 // ---------------------------------------------------------------------------
 
+// Reserve the id on the IPC thread, before dispatching async work. Otherwise a
+// close or WebView reload could run before the first poll of the spawn future.
 #[tauri::command]
-fn pty_spawn(
+fn pty_reserve(ptys: State<'_, PtyManager>, id: String) {
+    ptys.reserve(&id);
+}
+
+#[tauri::command]
+async fn pty_spawn(
     ptys: State<'_, PtyManager>,
     id: String,
     target: Target,
@@ -64,7 +75,13 @@ fn pty_spawn(
     cwd: Option<String>,
     on_event: Channel<PtyEvent>,
 ) -> Result<(), String> {
-    ptys.spawn(id, target, cols, rows, cwd, on_event)
+    let ptys = ptys.inner().clone();
+    blocking(move || ptys.spawn(id, target, cols, rows, cwd, on_event)).await
+}
+
+#[tauri::command]
+fn pty_ack(ptys: State<'_, PtyManager>, id: String, bytes: usize) {
+    ptys.ack(&id, bytes);
 }
 
 #[tauri::command]
@@ -92,8 +109,12 @@ fn pty_kill(ptys: State<'_, PtyManager>, id: String) {
 /// Called when the page (re)loads: terminals from a previous page load can
 /// no longer be reached, so don't leave their shells running.
 #[tauri::command]
-fn pty_kill_all(ptys: State<'_, PtyManager>) {
-    ptys.kill_all()
+async fn pty_kill_all(ptys: State<'_, PtyManager>) -> Result<(), String> {
+    let ptys = ptys.inner().clone();
+    blocking(move || {
+        ptys.kill_all();
+        Ok(())
+    }).await
 }
 
 // ---------------------------------------------------------------------------
@@ -101,33 +122,42 @@ fn pty_kill_all(ptys: State<'_, PtyManager>) {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn tunnels_get(t: State<'_, TunnelManager>) -> TunnelsSnapshot {
-    t.snapshot()
+async fn tunnels_get(t: State<'_, TunnelManager>) -> Result<TunnelsSnapshot, String> {
+    let t = t.inner().clone();
+    blocking(move || Ok(t.snapshot())).await
 }
 
 #[tauri::command]
-fn tunnel_upsert(t: State<'_, TunnelManager>, def: TunnelDef) -> Result<TunnelDef, String> {
-    t.upsert(def)
+async fn tunnel_upsert(t: State<'_, TunnelManager>, def: TunnelDef) -> Result<TunnelDef, String> {
+    let t = t.inner().clone();
+    blocking(move || t.upsert(def)).await
 }
 
 #[tauri::command]
-fn tunnel_delete(t: State<'_, TunnelManager>, id: String) {
-    t.delete(&id)
+async fn tunnel_delete(t: State<'_, TunnelManager>, id: String) -> Result<(), String> {
+    let t = t.inner().clone();
+    blocking(move || t.delete(&id)).await
 }
 
 #[tauri::command]
-fn tunnel_set_enabled(t: State<'_, TunnelManager>, id: String, enabled: bool) {
-    t.set_enabled(&id, enabled)
+async fn tunnel_set_enabled(t: State<'_, TunnelManager>, id: String, enabled: bool) -> Result<(), String> {
+    let t = t.inner().clone();
+    blocking(move || t.set_enabled(&id, enabled)).await
 }
 
 #[tauri::command]
-fn tunnel_restart(t: State<'_, TunnelManager>, id: String) {
-    t.restart(&id)
+async fn tunnel_restart(t: State<'_, TunnelManager>, id: String) -> Result<(), String> {
+    let t = t.inner().clone();
+    blocking(move || {
+        t.restart(&id);
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn tunnel_logs(t: State<'_, TunnelManager>, id: String) -> Vec<String> {
-    t.logs(&id)
+async fn tunnel_logs(t: State<'_, TunnelManager>, id: String) -> Result<Vec<String>, String> {
+    let t = t.inner().clone();
+    blocking(move || Ok(t.logs(&id))).await
 }
 
 #[tauri::command]
@@ -154,22 +184,29 @@ fn store_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn store_read(app: AppHandle, name: String) -> Result<Option<String>, String> {
+async fn store_read(app: AppHandle, name: String) -> Result<Option<String>, String> {
     let p = store_path(&app, &name)?;
-    Ok(std::fs::read_to_string(p).ok())
+    blocking(move || match std::fs::read_to_string(p) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }).await
 }
 
 #[tauri::command]
-fn store_write(app: AppHandle, name: String, content: String) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+async fn store_write(app: AppHandle, name: String, content: String) -> Result<(), String> {
     let p = store_path(&app, &name)?;
+    blocking(move || write_store_file(p, content)).await
+}
+
+fn write_store_file(p: PathBuf, content: String) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = p.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(&tmp, &p) {
+    if let Err(e) = std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &p)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -177,10 +214,13 @@ fn store_write(app: AppHandle, name: String, content: String) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn store_remove(app: AppHandle, name: String) -> Result<(), String> {
+async fn store_remove(app: AppHandle, name: String) -> Result<(), String> {
     let p = store_path(&app, &name)?;
-    let _ = std::fs::remove_file(p);
-    Ok(())
+    blocking(move || match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }).await
 }
 
 // ---------------------------------------------------------------------------
@@ -200,22 +240,41 @@ fn fix_path_env() {
         .stdout(Stdio::piped())
         .spawn();
     let Ok(mut child) = child else { return };
+    // Drain while the shell runs. A background job from a profile can inherit
+    // stdout, so stop when the shell exits rather than waiting for pipe EOF.
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut pipe = child.stdout.take().unwrap();
+    let mut output = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
-            _ => {
-                let _ = child.kill();
-                return;
+    // SAFETY: pipe owns this freshly created, read-only file descriptor.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != -1 {
+        let mut chunk = [0; 8192];
+        while Instant::now() < deadline && output.len() < 1024 * 1024 {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if child.try_wait().ok().flatten().is_some() {
+                        let _ = pipe.take(1024 * 1024).read_to_end(&mut output);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
             }
         }
     }
-    if let Ok(out) = child.wait_with_output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let path = text.split("__SSHY__").nth(1).unwrap_or("").trim().to_string();
-        if !path.is_empty() {
-            std::env::set_var("PATH", path);
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let text = String::from_utf8_lossy(&output);
+    if let Some((_, rest)) = text.split_once("__SSHY__") {
+        if let Some((path, _)) = rest.split_once("__SSHY__") {
+            if !path.trim().is_empty() {
+                std::env::set_var("PATH", path.trim());
+            }
         }
     }
 }
@@ -259,6 +318,15 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+// Tray Quit goes through the same close request as the title bar so the
+// webview can flush its layout and scrollback, even when the window is hidden.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn quit_requested() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show sshy", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit sshy", true, None::<&str>)?;
@@ -269,7 +337,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                QUITTING.store(true, Ordering::SeqCst);
+                if !app.get_webview_window("main").is_some_and(|w| w.close().is_ok()) {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -319,7 +392,10 @@ pub fn run() {
             ssh_config_path,
             open_ssh_config,
             platform,
+            quit_requested,
+            pty_reserve,
             pty_spawn,
+            pty_ack,
             pty_write,
             pty_write_binary,
             pty_resize,
@@ -349,6 +425,7 @@ pub fn run() {
             files::files_cancel,
             files::files_find,
             files::files_search,
+            files::files_cancel_search,
             files::git_status,
             files::git_diff,
             files::git_log,

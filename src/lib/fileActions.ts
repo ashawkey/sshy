@@ -38,18 +38,35 @@ export async function download(host: string, paths: string[], dirs: boolean) {
       if (!dest) return;
       const dir = parentPath(dest);
       if (!dir) return;
-      app.files.transfer(host, "down", host, LOCAL, paths, dir, baseName(dest));
+      const name = baseName(dest);
+      // The native dialog confirms overwrites of existing files. Don't grant
+      // blanket approval if the selected destination was new.
+      const approved = await api.exists(LOCAL, dir, [name]);
+      app.files.transfer(host, "down", host, LOCAL, paths, dir, name, approved);
       return;
     }
     const dir = await openDialog({ directory: true, title: `Download ${paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`} into…` });
     if (typeof dir !== "string") return;
-    const names = paths.map((p) => baseName(p));
-    const existing = await api.exists(LOCAL, dir, names);
-    if (existing.length && !(await confirmReplace(existing, baseName(dir)))) return;
-    app.files.transfer(host, "down", host, LOCAL, paths, dir, null);
+    const approved = await approveTransfer(LOCAL, dir, paths.map(baseName));
+    if (approved) app.files.transfer(host, "down", host, LOCAL, paths, dir, null, approved);
   } catch (e) {
     app.showToast(errText(e));
   }
+}
+
+/** Confirm all conflicts once. Only explicitly approved names may be replaced. */
+async function approveTransfer(host: string, dir: string, names: string[]): Promise<string[] | null> {
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) throw new Error(`Multiple items have the same destination: ${name}`);
+    seen.add(name);
+  }
+  const existing: string[] = [];
+  for (let i = 0; i < names.length; i += 1000) {
+    existing.push(...await api.exists(host, dir, names.slice(i, i + 1000)));
+  }
+  if (existing.length && !(await confirmReplace(existing, baseName(dir)))) return null;
+  return existing;
 }
 
 async function confirmReplace(existing: string[], dirName?: string): Promise<boolean> {
@@ -68,13 +85,14 @@ export async function upload(host: string, dir: string, localPaths?: string[], f
       paths = Array.isArray(picked) ? picked : [picked];
     }
     if (!paths.length) return;
-    const existing = await api.exists(host, dir, paths.map((p) => baseName(p)));
-    if (existing.length && !(await confirmReplace(existing, baseName(dir)))) return;
+    const names = paths.map(baseName);
+    const approved = await approveTransfer(host, dir, names);
+    if (!approved) return;
     const f = app.files.of(host);
-    const destPaths = paths.map((p) => joinPath(dir, baseName(p)));
-    const what = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    const destPaths = names.map((name) => joinPath(dir, name));
+    const what = paths.length === 1 ? names[0] : `${paths.length} items`;
     const verb = host === LOCAL ? "Copied" : "Uploaded";
-    app.files.transfer(host, "up", LOCAL, host, paths, dir, null, (ok) => {
+    app.files.transfer(host, "up", LOCAL, host, paths, dir, null, approved, (ok) => {
       void f.reloadFolder(dir, ok).then(() => {
         if (ok) app.files.markUploaded(host, dir, destPaths);
       });

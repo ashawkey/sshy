@@ -23,15 +23,17 @@
 
   function reconnect(host: string) {
     app.reconnectHost(host);
-    if (app.focused) app.sessions.get(app.focused)?.focus();
+    app.restoreFocus();
   }
 
   function startResize(e: PointerEvent, d: Divider) {
     if (e.button !== 0 || !rootEl) return;
     e.preventDefault();
     const box = rootEl.getBoundingClientRect();
+    const startTab = tab;
     resizing = d.path.join("");
     const onMove = (ev: PointerEvent) => {
+      if (startTab !== tab) return;
       const ratio =
         d.dir === "h"
           ? (ev.clientX - box.left - d.rect.x * box.width) / (d.rect.w * box.width)
@@ -40,6 +42,7 @@
     };
     const onUp = () => {
       resizing = null;
+      if (startTab === tab) for (const id of app.visible) app.sessions.get(id)?.fitNow();
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -58,7 +61,7 @@
   }
 </script>
 
-<div class="panes" class:resizing={resizing !== null} bind:this={rootEl}>
+<div class="panes" class:resizing={resizing !== null} bind:this={rootEl} inert={app.files.viewer !== null}>
   {#each app.terms as t (t.id)}
     {@const r = rects.get(t.id)}
     {@const focused = split && app.focused === t.id}

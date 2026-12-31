@@ -1,4 +1,4 @@
-import { parseSubmittedLine, commandName, isPromptLine } from "../src/lib/command.ts";
+import { parseSubmittedLine, commandName, isPromptLine, isIdlePrompt } from "../src/lib/command.ts";
 let fail = 0; const t = (n: string, g: unknown, w: unknown) => { const ok = JSON.stringify(g) === JSON.stringify(w); if (!ok) fail++; console.log(ok ? "ok  " : "FAIL", n, ok ? "" : JSON.stringify({ g, w })); };
 t("bash prompt", parseSubmittedLine("kiui@gpu:~/proj$ python train.py --lr 1e-4"), { prompt: "kiui@gpu:~/proj$", name: "python" });
 t("conda prompt", parseSubmittedLine("(base) kiui@gpu:~$ nvidia-smi"), { prompt: "(base) kiui@gpu:~$", name: "nvidia-smi" });
@@ -19,6 +19,17 @@ t("program output not prompt", isPromptLine("Epoch 3/10 loss=0.2", "kiui@gpu:~$"
 t("python REPL not prompt", isPromptLine(">>> ", "kiui@gpu:~$"), false);
 t("progress 100% not prompt", isPromptLine("downloading 100%", "u@h:~$"), false);
 t("bare $ not prompt", isPromptLine("$ ", "u@h:~$"), false);
+t("long output", isPromptLine("a".repeat(100000), ""), false);
+for (const p of ["u@h:~$ ", "(base) dev@gpu-node-01:~/projects/diffusion$ ", "root@box:/# ", "u@mac code % ", "~/code ❯ ", "[u@host ~]$ "]) {
+  t(`idle ${p}`, isIdlePrompt(p, false), true);
+}
+for (const p of ["", "$ ", "password: ", "login: ", ">>> ", "mysql> ", "100% ", "loading 5% ", "u@h:~$  ", "u@h:~$ echo $ ", "u@h:~$ foo", "u@h:~$ ~/code ❯ "]) {
+  t(`not idle ${p}`, isIdlePrompt(p, false), false);
+}
+t("idle PowerShell", isIdlePrompt("(base) PS C:\\Program Files> ", true), true);
+t("PowerShell input", isIdlePrompt("PS C:\\> echo > ", true), false);
+t("nested PowerShell", isIdlePrompt("PS C:\\>> ", true), false);
+t("not PowerShell", isIdlePrompt("C:\\> ", true), false);
 console.log(fail ? `${fail} failed` : "all passed");
 import { promptCwd, dirLabel } from "../src/lib/command.ts";
 t("cwd bash", promptCwd("kiui@gpu:~/projects/diffusion$ "), "~/projects/diffusion");

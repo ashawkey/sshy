@@ -8,8 +8,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const FXP_INIT: u8 = 1;
 const FXP_VERSION: u8 = 2;
@@ -41,7 +41,7 @@ const FX_PERMISSION_DENIED: u32 = 3;
 pub const OPEN_READ: u32 = 0x01;
 pub const OPEN_WRITE: u32 = 0x02;
 pub const OPEN_CREATE: u32 = 0x08;
-pub const OPEN_TRUNCATE: u32 = 0x10;
+const OPEN_EXCL: u32 = 0x20;
 
 const ATTR_SIZE: u32 = 0x01;
 const ATTR_UIDGID: u32 = 0x02;
@@ -53,8 +53,22 @@ const ATTR_EXTENDED: u32 = 0x8000_0000;
 const CHUNK: usize = 32 * 1024;
 /// Requests kept in flight while streaming a file.
 const DEPTH: usize = 32;
+const MAX_PENDING: usize = 8 * DEPTH;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+pub(super) fn check_cancel(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    Ok(())
+}
+
+fn wait_time(deadline: Instant, cancel: Option<&AtomicBool>) -> Duration {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if cancel.is_some() { left.min(CANCEL_POLL) } else { left }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Attrs {
@@ -70,6 +84,12 @@ impl Attrs {
     pub fn is_dir(&self) -> bool {
         self.file_type() == 0o040000
     }
+    pub fn has_type(&self) -> bool {
+        self.file_type() != 0
+    }
+    pub fn is_regular(&self) -> bool {
+        self.file_type() == 0o100000
+    }
     pub fn is_link(&self) -> bool {
         self.file_type() == 0o120000
     }
@@ -80,13 +100,36 @@ struct Reply {
     body: Vec<u8>,
 }
 
-type Pending = Arc<Mutex<HashMap<u32, mpsc::Sender<Reply>>>>;
+struct Transport {
+    alive: AtomicBool,
+    pending: Mutex<HashMap<u32, mpsc::Sender<Reply>>>,
+    slot: Condvar,
+    terminate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Transport {
+    fn shutdown(&self) {
+        if self.alive.swap(false, Ordering::SeqCst) {
+            // Dropping the senders wakes every waiting request with an error.
+            self.pending.lock().unwrap().clear();
+            self.slot.notify_all();
+            if let Some(terminate) = self.terminate.lock().unwrap().take() {
+                terminate();
+            }
+        }
+    }
+}
+
+struct Request {
+    rx: mpsc::Receiver<Reply>,
+    deadline: Instant,
+}
 
 pub struct Sftp {
-    out: Mutex<Box<dyn Write + Send>>,
-    pending: Pending,
+    out: mpsc::SyncSender<Vec<u8>>,
+    transport: Arc<Transport>,
+    home: OnceLock<String>,
     next: AtomicU32,
-    alive: Arc<AtomicBool>,
     posix_rename: bool,
 }
 
@@ -211,30 +254,54 @@ impl Sftp {
     pub fn start(
         mut input: impl Read + Send + 'static,
         mut output: impl Write + Send + 'static,
+        cancel: &dyn Fn() -> bool,
+        terminate: impl FnOnce() + Send + 'static,
     ) -> io::Result<Sftp> {
         let mut init = Vec::new();
         put_u32(&mut init, 5);
         init.push(FXP_INIT);
         put_u32(&mut init, 3);
-        output.write_all(&init)?;
-        output.flush()?;
-
-        let pending: Pending = Arc::default();
-        let alive = Arc::new(AtomicBool::new(true));
+        let (out, packets) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING);
+        let transport = Arc::new(Transport {
+            alive: AtomicBool::new(true),
+            pending: Mutex::new(HashMap::new()),
+            slot: Condvar::new(),
+            terminate: Mutex::new(Some(Box::new(terminate))),
+        });
         let (hs_tx, hs_rx) = mpsc::channel::<io::Result<bool>>();
+        // Only this thread touches the pipe. Even INIT and a full pipe are
+        // covered by the caller's deadline; termination releases the writer.
         {
-            let pending = pending.clone();
-            let alive = alive.clone();
+            let transport = transport.clone();
+            let hs_tx = hs_tx.clone();
+            std::thread::spawn(move || {
+                for pkt in std::iter::once(init).chain(packets) {
+                    if !transport.alive.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) = output.write_all(&pkt).and_then(|_| output.flush()) {
+                        transport.shutdown();
+                        let _ = hs_tx.send(Err(e));
+                        break;
+                    }
+                }
+            });
+        }
+        {
+            let transport = transport.clone();
             std::thread::spawn(move || {
                 let version = read_packet(&mut input).and_then(|(kind, body)| {
                     if kind != FXP_VERSION {
                         return Err(bad());
                     }
                     let mut r = Rd::new(&body);
-                    r.u32()?;
+                    if r.u32()? != 3 {
+                        return Err(bad());
+                    }
                     let mut posix_rename = false;
-                    while let (Ok(name), Ok(_)) = (r.string(), r.bytes()) {
-                        posix_rename |= name == "posix-rename@openssh.com";
+                    while r.p < body.len() {
+                        let (name, version) = (r.bytes()?, r.bytes()?);
+                        posix_rename |= name == b"posix-rename@openssh.com" && version == b"1";
                     }
                     Ok(posix_rename)
                 });
@@ -246,68 +313,108 @@ impl Sftp {
                             break;
                         }
                         let id = u32::from_be_bytes(body[..4].try_into().unwrap());
-                        let tx = pending.lock().unwrap().remove(&id);
+                        let tx = transport.pending.lock().unwrap().remove(&id);
                         if let Some(tx) = tx {
+                            transport.slot.notify_all();
                             let _ = tx.send(Reply { kind, body: body[4..].to_vec() });
                         }
                     }
                 }
-                alive.store(false, Ordering::SeqCst);
-                // Dropping the senders wakes every waiting request with an error.
-                pending.lock().unwrap().clear();
+                transport.shutdown();
             });
         }
-        let posix_rename = match hs_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-            Ok(r) => r?,
-            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "sftp handshake timed out")),
-        };
-        Ok(Sftp {
-            out: Mutex::new(Box::new(output)),
-            pending,
+        let mut s = Sftp {
+            out,
+            transport,
+            home: OnceLock::new(),
             next: AtomicU32::new(1),
-            alive,
-            posix_rename,
-        })
+            posix_rename: false,
+        };
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            if cancel() {
+                return Err(closed());
+            }
+            match hs_rx.recv_timeout(CANCEL_POLL) {
+                Ok(r) => {
+                    s.posix_rename = r?;
+                    return Ok(s);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(closed()),
+                Err(_) if Instant::now() >= deadline => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "sftp handshake timed out"));
+                }
+                Err(_) => (),
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.transport.shutdown();
     }
 
     pub fn alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.transport.alive.load(Ordering::SeqCst)
     }
 
-    fn send(&self, kind: u8, body: &[u8]) -> io::Result<mpsc::Receiver<Reply>> {
-        if !self.alive() {
-            return Err(closed());
-        }
+    fn timed_out(&self) -> io::Error {
+        self.shutdown();
+        io::Error::new(io::ErrorKind::TimedOut, "sftp request timed out")
+    }
+
+    fn send(&self, kind: u8, body: &[u8]) -> io::Result<Request> {
+        self.dispatch(kind, body, None)
+    }
+
+    fn dispatch(&self, kind: u8, body: &[u8], cancel: Option<&AtomicBool>) -> io::Result<Request> {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
         let mut pkt = Vec::with_capacity(body.len() + 9);
         put_u32(&mut pkt, (body.len() + 5) as u32);
         pkt.push(kind);
         put_u32(&mut pkt, id);
         pkt.extend_from_slice(body);
-        let res = {
-            let mut out = self.out.lock().unwrap();
-            out.write_all(&pkt).and_then(|_| out.flush())
-        };
-        if let Err(e) = res {
-            self.pending.lock().unwrap().remove(&id);
-            self.alive.store(false, Ordering::SeqCst);
-            return Err(e);
+        let mut pending = self.transport.pending.lock().unwrap();
+        // Every queued packet occupies a pending slot until the router gets
+        // its reply, even if the caller has stopped waiting. Thus a free slot
+        // also guarantees room in the writer queue.
+        loop {
+            check_cancel(cancel)?;
+            if !self.alive() {
+                return Err(closed());
+            }
+            let left = wait_time(deadline, cancel);
+            if left.is_zero() {
+                drop(pending);
+                return Err(self.timed_out());
+            }
+            if pending.len() < MAX_PENDING && !pending.contains_key(&id) {
+                break;
+            }
+            pending = self.transport.slot.wait_timeout(pending, left).unwrap().0;
         }
-        Ok(rx)
+        self.out.try_send(pkt).map_err(|_| closed())?;
+        pending.insert(id, tx);
+        Ok(Request { rx, deadline })
     }
 
-    fn wait(&self, rx: mpsc::Receiver<Reply>) -> io::Result<Reply> {
-        match rx.recv_timeout(REPLY_TIMEOUT) {
-            Ok(r) => Ok(r),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Mark the session dead so the next request closes and reconnects cleanly.
-                self.alive.store(false, Ordering::SeqCst);
-                self.pending.lock().unwrap().clear();
-                Err(io::Error::new(io::ErrorKind::TimedOut, "sftp request timed out"))
+    fn wait(&self, req: Request) -> io::Result<Reply> {
+        self.wait_cancel(&req, None)
+    }
+
+    fn wait_cancel(&self, req: &Request, cancel: Option<&AtomicBool>) -> io::Result<Reply> {
+        loop {
+            check_cancel(cancel)?;
+            match req.rx.recv_timeout(wait_time(req.deadline, cancel)) {
+                Ok(r) => return Ok(r),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(closed()),
+                Err(_) if Instant::now() >= req.deadline => {
+                    check_cancel(cancel)?;
+                    return Err(self.timed_out());
+                }
+                Err(_) => (),
             }
-            Err(_) => Err(closed()),
         }
     }
 
@@ -345,6 +452,15 @@ impl Sftp {
         }
     }
 
+    pub fn home(&self) -> io::Result<String> {
+        if let Some(h) = self.home.get() {
+            return Ok(h.clone());
+        }
+        let h = self.realpath(".")?;
+        let _ = self.home.set(h.clone());
+        Ok(h)
+    }
+
     pub fn realpath(&self, path: &str) -> io::Result<String> {
         let (k, b) = Self::path_req(FXP_REALPATH, path);
         let r = self.call(k, &b)?;
@@ -354,7 +470,7 @@ impl Sftp {
                 if rd.u32()? == 0 {
                     return Err(bad());
                 }
-                rd.string()
+                String::from_utf8(rd.bytes()?.to_vec()).map_err(|_| bad())
             }
             FXP_STATUS => Err(status_error(&r.body)),
             _ => Err(bad()),
@@ -371,27 +487,33 @@ impl Sftp {
         Self::expect_attrs(self.call(k, &b)?)
     }
 
-    /// `stat` many paths with all requests in flight at once.
     pub fn stat_many(&self, paths: &[String]) -> Vec<io::Result<Attrs>> {
-        let rxs: Vec<_> = paths
-            .iter()
-            .map(|p| {
-                let (k, b) = Self::path_req(FXP_STAT, p);
-                self.send(k, &b)
-            })
-            .collect();
-        rxs.into_iter()
-            .map(|rx| Self::expect_attrs(self.wait(rx?)?))
-            .collect()
+        self.batch_attrs(paths, true, None).collect()
     }
 
-    pub fn open(&self, path: &str, flags: u32) -> io::Result<Vec<u8>> {
+    pub fn lstat_many(&self, paths: &[String]) -> Vec<io::Result<Attrs>> {
+        self.batch_attrs(paths, false, None).collect()
+    }
+
+    pub(super) fn batch_attrs<'a>(
+        &'a self, paths: &'a [String], follow: bool, cancel: Option<&'a AtomicBool>,
+    ) -> impl Iterator<Item = io::Result<Attrs>> + 'a {
+        let kind = if follow { FXP_STAT } else { FXP_LSTAT };
+        paths.chunks(DEPTH).flat_map(move |batch| {
+            let requests: Vec<_> = batch.iter().map(|p| {
+                self.dispatch(kind, &Self::path_req(kind, p).1, cancel)
+            }).collect();
+            requests.into_iter().map(move |req| Self::expect_attrs(self.wait_cancel(&req?, cancel)?))
+        })
+    }
+
+    fn open(&self, path: &str, flags: u32, mode: Option<u32>) -> io::Result<Vec<u8>> {
         let mut b = Vec::new();
         put_str(&mut b, path.as_bytes());
         put_u32(&mut b, flags);
         if flags & OPEN_CREATE != 0 {
             put_u32(&mut b, ATTR_PERMISSIONS);
-            put_u32(&mut b, 0o644);
+            put_u32(&mut b, mode.unwrap_or(0o600) & 0o777);
         } else {
             put_u32(&mut b, 0);
         }
@@ -404,50 +526,84 @@ impl Sftp {
         Self::expect_ok(self.call(FXP_CLOSE, &b)?)
     }
 
-    pub fn read_dir(&self, path: &str, max: usize) -> io::Result<(Vec<(String, Attrs)>, bool)> {
+    pub fn read_dir(
+        self: &Arc<Self>, path: &str, max: usize, cancel: Option<&AtomicBool>,
+    ) -> io::Result<(Vec<(String, Attrs)>, bool)> {
+        let strict = cancel.is_some();
         let (k, b) = Self::path_req(FXP_OPENDIR, path);
-        let handle = Self::expect_handle(self.call(k, &b)?)?;
+        let open = self.dispatch(k, &b, cancel)?;
+        let handle = match self.wait_cancel(&open, cancel) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                // OPENDIR may still succeed. Don't abandon the resulting handle.
+                let s = self.clone();
+                std::thread::spawn(move || {
+                    if let Ok(handle) = s.wait(open).and_then(Self::expect_handle) {
+                        let _ = s.close(&handle);
+                    }
+                });
+                return Err(e);
+            }
+            reply => Self::expect_handle(reply?)?,
+        };
         let mut hb = Vec::new();
         put_str(&mut hb, &handle);
-        let mut out = Vec::new();
-        let mut truncated = false;
-        let res = loop {
-            if out.len() >= max {
-                truncated = true;
-                break Ok(());
-            }
-            let r = match self.call(FXP_READDIR, &hb) {
-                Ok(r) => r,
-                Err(e) => break Err(e),
-            };
-            match r.kind {
-                FXP_NAME => {
-                    let mut rd = Rd::new(&r.body);
-                    let parsed = (|| -> io::Result<()> {
-                        for _ in 0..rd.u32()? {
-                            let name = rd.string()?;
-                            rd.bytes()?; // longname
-                            let attrs = rd.attrs()?;
-                            if name != "." && name != ".." {
-                                out.push((name, attrs));
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = parsed {
-                        break Err(e);
-                    }
+        let res = (|| {
+            let mut out = Vec::new();
+            loop {
+                let req = self.dispatch(FXP_READDIR, &hb, cancel)?;
+                let r = self.wait_cancel(&req, cancel)?;
+                match r.kind {
+                    FXP_STATUS if status_code(&r.body) == FX_EOF => return Ok((out, false)),
+                    FXP_STATUS => return Err(status_error(&r.body)),
+                    FXP_NAME => (),
+                    _ => return Err(bad()),
                 }
-                FXP_STATUS if status_code(&r.body) == FX_EOF => break Ok(()),
-                FXP_STATUS => break Err(status_error(&r.body)),
-                _ => break Err(bad()),
+                let mut rd = Rd::new(&r.body);
+                let count = rd.u32()?;
+                if count == 0 {
+                    return Err(bad());
+                }
+                for _ in 0..count {
+                    check_cancel(cancel)?;
+                    let name = if strict {
+                        String::from_utf8(rd.bytes()?.to_vec()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 filename in remote directory")
+                        })?
+                    } else {
+                        rd.string()?
+                    };
+                    rd.bytes()?; // longname
+                    let attrs = rd.attrs()?;
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if name.is_empty() || name.contains(['/', '\0']) {
+                        return Err(bad());
+                    }
+                    if out.len() == max {
+                        return Ok((out, true));
+                    }
+                    out.push((name, attrs));
+                }
             }
+        })();
+        // CLOSE must be dispatched even on cancellation. If no slot is
+        // available, let cleanup wait for it without holding up the caller.
+        let close = match self.dispatch(FXP_CLOSE, &hb, cancel) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                let s = self.clone();
+                std::thread::spawn(move || {
+                    let _ = s.close(&handle);
+                });
+                return Err(e);
+            }
+            Ok(req) => self.wait_cancel(&req, cancel).and_then(Self::expect_ok),
+            Err(e) => Err(e),
         };
-        let _ = self.close(&handle);
-        res.map(|_| {
-            out.truncate(max);
-            (out, truncated)
-        })
+        if strict && res.is_ok() {
+            close?;
+        }
+        res
     }
 
     pub fn mkdir(&self, path: &str) -> io::Result<()> {
@@ -462,22 +618,27 @@ impl Sftp {
         Self::expect_ok(self.call(k, &b)?)
     }
 
-    /// Rename, replacing `to` if it exists.
-    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+    pub fn publish(&self, from: &str, to: &str, replace: bool) -> io::Result<()> {
         let mut b = Vec::new();
-        if self.posix_rename {
+        let kind = if replace {
+            if !self.posix_rename {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "server does not support atomic replacement"));
+            }
             put_str(&mut b, b"posix-rename@openssh.com");
-            put_str(&mut b, from.as_bytes());
-            put_str(&mut b, to.as_bytes());
-            return Self::expect_ok(self.call(FXP_EXTENDED, &b)?);
-        }
-        // Plain SFTP v3 rename refuses to replace an existing file.
-        if self.lstat(to).is_ok() {
-            self.remove(to)?;
-        }
+            FXP_EXTENDED
+        } else {
+            // SFTP v3 RENAME must fail when the destination exists.
+            FXP_RENAME
+        };
         put_str(&mut b, from.as_bytes());
         put_str(&mut b, to.as_bytes());
-        Self::expect_ok(self.call(FXP_RENAME, &b)?)
+        Self::expect_ok(self.call(kind, &b)?)
+    }
+}
+
+impl Drop for Sftp {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -488,17 +649,20 @@ pub struct SftpReader {
     s: Arc<Sftp>,
     handle: Vec<u8>,
     next_off: u64,
-    /// Never request data past this offset (previews read only a prefix).
+    /// Exclusive end of data. Sized transfers also check EOF at this offset.
     limit: u64,
-    pending: VecDeque<(u64, usize, mpsc::Receiver<Reply>)>,
+    check_size: bool,
+    pending: VecDeque<(u64, usize, Request)>,
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
 }
 
 impl SftpReader {
-    pub fn open(s: Arc<Sftp>, path: &str) -> io::Result<Self> {
-        Self::open_limited(s, path, u64::MAX)
+    pub fn open_sized(s: Arc<Sftp>, path: &str, size: Option<u64>) -> io::Result<Self> {
+        let mut reader = Self::open_limited(s, path, size.unwrap_or(u64::MAX))?;
+        reader.check_size = size.is_some();
+        Ok(reader)
     }
 
     pub fn open_limited(s: Arc<Sftp>, path: &str, limit: u64) -> io::Result<Self> {
@@ -506,25 +670,37 @@ impl SftpReader {
     }
 
     pub fn open_range(s: Arc<Sftp>, path: &str, start: u64, limit: u64) -> io::Result<Self> {
-        let handle = s.open(path, OPEN_READ)?;
-        Ok(SftpReader { s, handle, next_off: start, limit, pending: VecDeque::new(), buf: Vec::new(), pos: 0, eof: false })
+        let handle = s.open(path, OPEN_READ, None)?;
+        Ok(SftpReader {
+            s, handle, next_off: start, limit, check_size: false,
+            pending: VecDeque::new(), buf: Vec::new(), pos: 0, eof: false,
+        })
     }
 
-    fn request(&mut self, off: u64) -> io::Result<()> {
+    fn request(&self, off: u64, len: usize) -> io::Result<Request> {
         let mut b = Vec::new();
         put_str(&mut b, &self.handle);
         put_u64(&mut b, off);
-        put_u32(&mut b, CHUNK as u32);
-        let rx = self.s.send(FXP_READ, &b)?;
-        self.pending.push_back((off, CHUNK, rx));
-        Ok(())
+        put_u32(&mut b, len as u32);
+        self.s.send(FXP_READ, &b)
     }
 
     fn fill(&mut self) -> io::Result<()> {
-        while !self.eof && self.pending.len() < DEPTH && self.next_off < self.limit {
+        // Don't speculate a whole window before an unknown-size file has
+        // returned even one full chunk.
+        let probing = self.limit == u64::MAX && self.next_off <= CHUNK as u64 && self.buf.len() < CHUNK;
+        let depth = if probing { 1 } else { DEPTH };
+        while self.pending.len() < depth && self.next_off < self.limit {
             let off = self.next_off;
-            self.request(off)?;
-            self.next_off += CHUNK as u64;
+            let len = (self.limit - off).min(CHUNK as u64) as usize;
+            let req = self.request(off, len)?;
+            self.pending.push_back((off, len, req));
+            self.next_off += len as u64;
+        }
+        // Pipeline a single-byte growth probe alongside the last data range.
+        if self.check_size && self.pending.len() < depth && self.pending.back().is_none_or(|p| p.0 < self.limit) {
+            let req = self.request(self.limit, 1)?;
+            self.pending.push_back((self.limit, 1, req));
         }
         let Some((off, len, rx)) = self.pending.pop_front() else {
             self.eof = true;
@@ -532,21 +708,27 @@ impl SftpReader {
         };
         let r = self.s.wait(rx)?;
         match r.kind {
+            FXP_DATA if off == self.limit => Err(io::Error::other("source file grew during transfer")),
             FXP_DATA => {
                 let data = Rd::new(&r.body).bytes()?.to_vec();
-                if data.is_empty() {
-                    self.eof = true;
-                    self.pending.clear();
-                } else if data.len() < len {
-                    // Short read: re-request the rest of the file from here.
-                    self.pending.clear();
-                    self.next_off = off + data.len() as u64;
+                if data.is_empty() || data.len() > len {
+                    return Err(bad());
+                }
+                if data.len() < len {
+                    // Repair just the gap, ahead of the already queued ranges.
+                    let start = off + data.len() as u64;
+                    let missing = len - data.len();
+                    let req = self.request(start, missing)?;
+                    self.pending.push_front((start, missing, req));
                 }
                 self.buf = data;
                 self.pos = 0;
                 Ok(())
             }
             FXP_STATUS if status_code(&r.body) == FX_EOF => {
+                if self.check_size && off < self.limit {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "source file shrank during transfer"));
+                }
                 self.eof = true;
                 self.pending.clear();
                 Ok(())
@@ -559,6 +741,9 @@ impl SftpReader {
 
 impl Read for SftpReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         while self.pos >= self.buf.len() {
             if self.eof && self.pending.is_empty() {
                 return Ok(0);
@@ -586,14 +771,15 @@ pub struct SftpWriter {
     s: Arc<Sftp>,
     handle: Vec<u8>,
     off: u64,
-    pending: VecDeque<mpsc::Receiver<Reply>>,
+    pending: VecDeque<Request>,
     buf: Vec<u8>,
     closed: bool,
 }
 
 impl SftpWriter {
-    pub fn create(s: Arc<Sftp>, path: &str) -> io::Result<Self> {
-        let handle = s.open(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE)?;
+    pub fn create(s: Arc<Sftp>, path: &str, mode: Option<u32>) -> io::Result<Self> {
+        let flags = OPEN_WRITE | OPEN_CREATE | OPEN_EXCL;
+        let handle = s.open(path, flags, mode)?;
         Ok(SftpWriter { s, handle, off: 0, pending: VecDeque::new(), buf: Vec::new(), closed: false })
     }
 
@@ -655,6 +841,184 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    #[cfg(unix)]
+    fn mock_session() -> (Arc<Sftp>, std::os::unix::net::UnixStream) {
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        server.write_all(&[0, 0, 0, 5, FXP_VERSION, 0, 0, 0, 3]).unwrap();
+        let stop = client.try_clone().unwrap();
+        let s = Sftp::start(client.try_clone().unwrap(), client, &|| false, move || {
+            let _ = stop.shutdown(std::net::Shutdown::Both);
+        }).unwrap();
+        assert_eq!(read_packet(&mut server).unwrap().0, FXP_INIT);
+        (Arc::new(s), server)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_read_repairs_only_the_gap() {
+        let (s, mut server) = mock_session();
+        let worker = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut reader = SftpReader::open_limited(s, "file", CHUNK as u64 + 3).unwrap();
+            reader.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut reply = |kind, response, range, data: &[u8]| {
+            let (k, req) = read_packet(&mut server).unwrap();
+            assert_eq!(k, kind);
+            let mut rd = Rd::new(&req);
+            let id = rd.u32().unwrap();
+            rd.bytes().unwrap();
+            if let Some(range) = range {
+                assert_eq!((rd.u64().unwrap(), rd.u32().unwrap()), range);
+            }
+            let mut packet = Vec::new();
+            put_u32(&mut packet, 9 + data.len() as u32);
+            packet.push(response);
+            put_u32(&mut packet, id);
+            put_str(&mut packet, data); // empty string encodes FX_OK for CLOSE
+            server.write_all(&packet).unwrap();
+        };
+        reply(FXP_OPEN, FXP_HANDLE, None, b"h");
+        reply(FXP_READ, FXP_DATA, Some((0, CHUNK as u32)), &vec![1; CHUNK - 2]);
+        reply(FXP_READ, FXP_DATA, Some((CHUNK as u64, 3)), b"end");
+        reply(FXP_READ, FXP_DATA, Some((CHUNK as u64 - 2, 2)), b"ab");
+        reply(FXP_CLOSE, FXP_STATUS, None, b"");
+        let data = worker.join().unwrap();
+        assert_eq!(&data[CHUNK - 2..], b"abend");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_output_has_a_deadline_and_wakes_other_waiters() {
+        let (s, _server) = mock_session();
+        assert_eq!(s.publish("a", "b", true).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let mut first = s.send(FXP_WRITE, &vec![0; 1024 * 1024]).unwrap();
+        let second = s.send(FXP_STAT, &[]).unwrap();
+        for _ in 2..MAX_PENDING {
+            s.send(FXP_STAT, &[]).unwrap();
+        }
+        let waiter = {
+            let s = s.clone();
+            std::thread::spawn(move || s.send(FXP_STAT, &[]).err().unwrap().kind())
+        };
+        first.deadline = Instant::now();
+        assert_eq!(s.wait(first).err().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(s.wait(second).err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(waiter.join().unwrap(), io::ErrorKind::BrokenPipe);
+        assert!(!s.alive());
+    }
+
+    #[cfg(unix)]
+    fn reply(server: &mut std::os::unix::net::UnixStream, req: &[u8], kind: u8, body: &[u8]) {
+        let mut packet = Vec::new();
+        put_u32(&mut packet, 5 + body.len() as u32);
+        packet.push(kind);
+        packet.extend_from_slice(&req[..4]);
+        packet.extend_from_slice(body);
+        server.write_all(&packet).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_waits_for_a_slot_in_a_full_pipeline() {
+        let (s, mut server) = mock_session();
+        for _ in 0..MAX_PENDING {
+            s.send(FXP_STAT, &[]).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let worker = s.clone();
+        std::thread::spawn(move || tx.send(worker.close(b"h")).unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (worker, flag) = (s.clone(), cancel.clone());
+        let (list_tx, list_rx) = mpsc::channel();
+        std::thread::spawn(move || list_tx.send(worker.read_dir("/", 10, Some(&flag))).unwrap());
+        let mut last = Vec::new();
+        for _ in 0..MAX_PENDING {
+            let (kind, req) = read_packet(&mut server).unwrap();
+            assert_eq!(kind, FXP_STAT);
+            last = req;
+        }
+        assert!(matches!(rx.recv_timeout(CANCEL_POLL), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(s.transport.pending.lock().unwrap().len(), MAX_PENDING);
+        cancel.store(true, Ordering::SeqCst);
+        let err = list_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        reply(&mut server, &last, FXP_ATTRS, &[0; 4]);
+        let (kind, req) = read_packet(&mut server).unwrap();
+        assert_eq!(kind, FXP_CLOSE);
+        reply(&mut server, &req, FXP_STATUS, &FX_OK.to_be_bytes());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(s.alive());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_list_closes_only_its_own_handle() {
+        for stage in [FXP_OPENDIR, FXP_READDIR, FXP_CLOSE] {
+            let (s, mut server) = mock_session();
+            let unrelated = s.send(FXP_STAT, &[]).unwrap();
+            let (_, stat) = read_packet(&mut server).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let (worker, flag) = (s.clone(), cancel.clone());
+            std::thread::spawn(move || tx.send(worker.read_dir("/", 10, Some(&flag))).unwrap());
+            let (kind, open) = read_packet(&mut server).unwrap();
+            assert_eq!(kind, FXP_OPENDIR);
+            let interrupt = || {
+                cancel.store(true, Ordering::SeqCst);
+                let err = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            };
+            if stage == FXP_OPENDIR {
+                interrupt();
+            }
+            reply(&mut server, &open, FXP_HANDLE, b"\0\0\0\x01h");
+            if stage != FXP_OPENDIR {
+                let (kind, read) = read_packet(&mut server).unwrap();
+                assert_eq!(kind, FXP_READDIR);
+                if stage == FXP_READDIR {
+                    interrupt();
+                }
+                reply(&mut server, &read, FXP_STATUS, &FX_EOF.to_be_bytes());
+            }
+            let (kind, close) = read_packet(&mut server).unwrap();
+            assert_eq!(kind, FXP_CLOSE);
+            assert_eq!(&close[4..], b"\0\0\0\x01h");
+            if stage == FXP_CLOSE {
+                interrupt();
+            }
+            reply(&mut server, &close, FXP_STATUS, &FX_OK.to_be_bytes());
+            reply(&mut server, &stat, FXP_ATTRS, &[0; 4]);
+            assert_eq!(s.wait(unrelated).unwrap().kind, FXP_ATTRS);
+            assert!(s.transport.pending.lock().unwrap().is_empty());
+            assert!(s.alive());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_metadata_wait_does_not_issue_another_batch() {
+        let (s, mut server) = mock_session();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (worker, flag) = (s.clone(), cancel.clone());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let paths = vec!["file".to_string(); DEPTH + 1];
+            let result: io::Result<Vec<_>> = worker.batch_attrs(&paths, false, Some(&flag)).collect();
+            tx.send(result).unwrap();
+        });
+        for _ in 0..DEPTH {
+            assert_eq!(read_packet(&mut server).unwrap().0, FXP_LSTAT);
+        }
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(s.next.load(Ordering::Relaxed), DEPTH as u32 + 1);
+        assert!(s.alive());
+    }
+
     /// Talks to a local OpenSSH `sftp-server` when one is installed.
     fn server() -> Option<(std::process::Child, Arc<Sftp>)> {
         let bin = ["/usr/lib/openssh/sftp-server", "/usr/lib/sftp-server", "/usr/libexec/sftp-server"]
@@ -668,7 +1032,7 @@ mod tests {
             .ok()?;
         let out = child.stdout.take().unwrap();
         let inp = child.stdin.take().unwrap();
-        let s = Sftp::start(out, inp).ok()?;
+        let s = Sftp::start(out, inp, &|| false, || ()).unwrap();
         Some((child, Arc::new(s)))
     }
 
@@ -687,14 +1051,14 @@ mod tests {
         // A file bigger than the pipeline (DEPTH * CHUNK) with uneven size.
         let data: Vec<u8> = (0..(DEPTH * CHUNK * 2 + 12345)).map(|i| (i * 7 % 251) as u8).collect();
         let f = format!("{d}/a.bin");
-        let mut w = SftpWriter::create(s.clone(), &format!("{f}.part")).unwrap();
+        let mut w = SftpWriter::create(s.clone(), &format!("{f}.part"), Some(0o700)).unwrap();
         w.write_all(&data).unwrap();
         w.finish().unwrap();
-        s.rename(&format!("{f}.part"), &f).unwrap();
+        s.publish(&format!("{f}.part"), &f, false).unwrap();
         assert_eq!(s.stat(&f).unwrap().size, Some(data.len() as u64));
 
         let mut back = Vec::new();
-        SftpReader::open(s.clone(), &f).unwrap().read_to_end(&mut back).unwrap();
+        SftpReader::open_sized(s.clone(), &f, Some(data.len() as u64)).unwrap().read_to_end(&mut back).unwrap();
         assert_eq!(back, data);
 
         // Partial read, as for previews.
@@ -702,20 +1066,42 @@ mod tests {
         SftpReader::open_limited(s.clone(), &f, 100).unwrap().take(100).read_to_end(&mut head).unwrap();
         assert_eq!(head, data[..100]);
         let mut small = Vec::new();
-        SftpReader::open(s.clone(), &format!("{d}/a.bin")).unwrap().take(3).read_to_end(&mut small).unwrap();
+        SftpReader::open_sized(s.clone(), &f, None).unwrap().take(3).read_to_end(&mut small).unwrap();
         assert_eq!(small, data[..3]);
 
         // Rename replaces an existing file.
         std::fs::write(dir.join("b.txt"), "old").unwrap();
         std::fs::write(dir.join("c.txt"), "new").unwrap();
-        s.rename(&format!("{d}/c.txt"), &format!("{d}/b.txt")).unwrap();
+        let b = format!("{d}/b.txt");
+        assert!(SftpWriter::create(s.clone(), &b, None).is_err());
+        assert!(s.publish(&format!("{d}/c.txt"), &b, false).is_err());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "old");
+        for expected in [0, 2, 4] {
+            let mut reader = SftpReader::open_sized(s.clone(), &b, Some(expected)).unwrap();
+            assert!(reader.read_to_end(&mut Vec::new()).is_err());
+        }
+        let before = s.next.load(Ordering::Relaxed);
+        let mut tiny = Vec::new();
+        SftpReader::open_sized(s.clone(), &b, Some(3)).unwrap().read_to_end(&mut tiny).unwrap();
+        assert_eq!(tiny, b"old");
+        assert_eq!(s.next.load(Ordering::Relaxed) - before, 4); // open, read, growth check, close
+        s.publish(&format!("{d}/c.txt"), &b, true).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "new");
 
-        let mut names: Vec<_> = s.read_dir(&d, 100).unwrap().0.into_iter().map(|(n, _)| n).collect();
+        let mut names: Vec<_> = s.read_dir(&d, 100, None).unwrap().0.into_iter().map(|(n, _)| n).collect();
         names.sort();
         assert_eq!(names, ["a.bin", "b.txt"]);
-        let (one, truncated) = s.read_dir(&d, 1).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (one, truncated) = s.read_dir(&d, 1, Some(&cancel)).unwrap();
         assert!(one.len() == 1 && truncated);
+        assert!(!s.read_dir(&d, 2, Some(&cancel)).unwrap().1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xff")), b"").unwrap();
+            assert_eq!(s.read_dir(&d, 3, Some(&cancel)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(s.read_dir(&d, 3, None).unwrap().0.len(), 3);
+        }
 
         let e = s.stat(&format!("{d}/missing")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);

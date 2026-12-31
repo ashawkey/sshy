@@ -11,12 +11,8 @@
   let openLogs = $state<string | null>(null);
   let logs = $state<string[]>([]);
   let confirmDelete = $state<string | null>(null);
-  let logTimer: ReturnType<typeof setInterval> | null = null;
 
-  onDestroy(() => {
-    clearInterval(clock);
-    if (logTimer) clearInterval(logTimer);
-  });
+  onDestroy(() => clearInterval(clock));
 
   const currentHost = $derived(app.selected === LOCAL ? "" : app.selected);
 
@@ -107,20 +103,31 @@
     };
   }
 
-  async function toggleLogs(id: string) {
-    if (logTimer) clearInterval(logTimer);
-    logTimer = null;
-    if (openLogs === id) {
-      openLogs = null;
-      return;
-    }
-    openLogs = id;
-    const load = async () => {
-      logs = await api.tunnelLogs(id).catch(() => []);
-    };
-    await load();
-    logTimer = setInterval(load, 1500);
+  function browserUrl(t: TunnelDef) {
+    const bind = t.kind === "local" ? t.bind?.trim().replace(/^\[(.*)\]$/, "$1") : "";
+    const host = !bind || bind === "*" ? "localhost" : bind === "0.0.0.0" ? "127.0.0.1" : bind === "::" ? "::1" : bind;
+    return `http://${host.includes(":") ? `[${host}]` : host}:${t.listenPort}`;
   }
+
+  const logId = $derived(app.tunnels.some((t) => t.id === openLogs) ? openLogs : null);
+  $effect(() => {
+    const id = logId;
+    logs = [];
+    if (!id) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      const result = await api.tunnelLogs(id).catch(() => []);
+      if (cancelled) return;
+      logs = result;
+      timer = setTimeout(load, 1500);
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
 
   async function remove(id: string) {
     if (confirmDelete !== id) {
@@ -129,7 +136,7 @@
       return;
     }
     confirmDelete = null;
-    if (openLogs === id) await toggleLogs(id);
+    if (openLogs === id) openLogs = null;
     await app.deleteTunnel(id);
   }
 </script>
@@ -196,13 +203,13 @@
               {#if (t.kind === "local" || (t.kind === "custom" && t.listenPort)) && st?.state === "running"}
                 <button
                   class="icon-btn"
-                  title="Open http://localhost:{t.listenPort}"
-                  onclick={() => openUrl(`http://localhost:${t.listenPort}`)}
+                  title="Open {browserUrl(t)}"
+                  onclick={() => openUrl(browserUrl(t))}
                 >
                   <Icon name="external" />
                 </button>
               {/if}
-              <button class="icon-btn" class:on={openLogs === t.id} title="Logs" onclick={() => toggleLogs(t.id)}>
+              <button class="icon-btn" class:on={openLogs === t.id} title="Logs" onclick={() => (openLogs = openLogs === t.id ? null : t.id)}>
                 <Icon name="logs" />
               </button>
               {#if t.enabled}

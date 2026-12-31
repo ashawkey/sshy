@@ -14,7 +14,7 @@ import {
   type SearchResult,
   type TransferEvent,
 } from "./api";
-import { fuzzyFilter, type FuzzyHit } from "./fuzzy";
+import { FuzzyIndex, type FuzzyHit } from "./fuzzy";
 import { baseName, joinPath, parentPath, relativeTo, resolveWorkdir } from "./paths";
 
 export const FILES_LOCAL = "@local";
@@ -34,14 +34,22 @@ export function clampFilesWidth(w: number): number {
   return Math.max(FILES_MIN_W, Math.min(FILES_MAX_W, Math.round(w)));
 }
 
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+// Listings are immutable and replaced on refresh. Let old sorted views expire with them.
+const sorted = new WeakMap<FileEntry[], Partial<Record<SortKey, FileEntry[]>>>();
+
 export function sortEntries(entries: FileEntry[], key: SortKey): FileEntry[] {
-  const byName = (a: FileEntry, b: FileEntry) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
-  return [...entries].sort((a, b) => {
+  const views = sorted.get(entries) ?? {};
+  if (views[key]) return views[key];
+  const result = [...entries].sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1;
     if (key === "mtime" && a.mtime !== b.mtime) return b.mtime - a.mtime;
     if (key === "size" && !a.dir && a.size !== b.size) return b.size - a.size;
-    return byName(a, b);
+    return byName.compare(a.name, b.name);
   });
+  views[key] = result;
+  sorted.set(entries, views);
+  return result;
 }
 
 export interface DirState {
@@ -83,12 +91,12 @@ export class HostFiles {
   // fuzzy find
   query = $state("");
   hits = $state.raw<FuzzyHit[]>([]);
-  indexing = $state(false);
+  private building = $state(false);
+  private filtering = $state(false);
+  indexing = $derived(this.building || this.filtering);
   indexError = $state<string | null>(null);
   indexTruncated = $state(false);
-  private index: { root: string; paths: string[]; at: number } | null = null;
-  private indexJob: Promise<void> | null = null;
-  private indexJobRoot: string | null = null;
+  private index: { root: string; fuzzy: FuzzyIndex; at: number } | null = null;
   private indexSeq = 0;
 
   // content search
@@ -96,18 +104,21 @@ export class HostFiles {
   searchResult = $state.raw<SearchResult | null>(null);
   searching = $state(false);
   searchError = $state<string | null>(null);
-  private searchSeq = 0;
+  // Non-reactive: component teardown can still see the previous render's `searching`.
+  private searchJob: symbol | null = null;
+  private searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   // git (only when asked)
   git = $state.raw<GitStatus | null>(null);
   gitLoading = $state(false);
   gitError = $state<string | null>(null);
   /** Directory git status was checked for. */
-  gitFor: string | null = null;
+  gitFor = $state<string | null>(null);
   private gitSeq = 0;
 
   private started = false;
   private startJob: Promise<void> | null = null;
+  private nextListing = 0;
   private dirSeq = new Map<string, number>();
   private savedOpen: string[] = [];
 
@@ -140,12 +151,16 @@ export class HostFiles {
       try {
         this.home = await api.home(this.host);
         if (!this.root) this.root = resolveWorkdir(workdir, this.home) ?? this.home;
-        let ok = await this.loadDir(this.root);
+        const root = this.root;
+        let ok = await this.loadDir(root);
+        if (this.root !== root) return;
         if (!ok && this.root !== this.home) {
           // The saved folder is gone: start at home.
+          this.invalidateSearch();
           this.root = this.home;
           this.onChange();
           ok = await this.loadDir(this.root);
+          if (this.root !== this.home) return;
         }
         if (!ok) {
           this.error = this.listings[this.root]?.error ?? `Cannot open ${this.root}`;
@@ -158,7 +173,7 @@ export class HostFiles {
           this.openDirs = next;
           this.savedOpen = [];
         }
-        await Promise.all([...this.openDirs].filter((d) => this.isUnderRoot(d)).map((d) => this.loadDir(d, true)));
+        await this.loadOpenDirs();
       } catch (e) {
         this.error = errText(e);
         this.started = false;
@@ -182,31 +197,67 @@ export class HostFiles {
     return this.root !== null && relativeTo(this.root, p) !== null;
   }
 
-  /** List `dir`; returns false on error. Folders that vanished are closed quietly. */
-  async loadDir(dir: string, quiet = false): Promise<boolean> {
-    const seq = (this.dirSeq.get(dir) ?? 0) + 1;
-    this.dirSeq.set(dir, seq);
-    const prev = this.listings[dir];
-    this.listings = { ...this.listings, [dir]: { listing: prev?.listing ?? null, loading: true, error: null } };
-    try {
-      const listing = await api.list(this.host, dir);
-      if (this.dirSeq.get(dir) !== seq) return true;
-      this.listings = { ...this.listings, [dir]: { listing, loading: false, error: null } };
-      return true;
-    } catch (e) {
-      if (this.dirSeq.get(dir) !== seq) return false;
-      const error = errText(e);
-      if (quiet && this.openDirs.has(dir)) {
-        const open = new Set(this.openDirs);
-        open.delete(dir);
-        this.openDirs = open;
-        const { [dir]: _, ...rest } = this.listings;
-        this.listings = rest;
-      } else {
-        this.listings = { ...this.listings, [dir]: { listing: null, loading: false, error } };
-      }
-      return false;
+  loadDir(dir: string): Promise<boolean> {
+    return this.loadDirs([dir]);
+  }
+
+  private async loadOpenDirs(refresh = false) {
+    const dirs = [...this.openDirs].filter((d) =>
+      d !== this.root && this.isUnderRoot(d) && (refresh || (!this.listings[d]?.listing && !this.listings[d]?.loading)),
+    );
+    const root = this.root;
+    for (let i = 0; i < dirs.length && root === this.root; i += 8) {
+      await this.loadDirs(dirs.slice(i, i + 8), true);
     }
+  }
+
+  /** Publish a refresh together, not one full tree rebuild per directory. */
+  private async loadDirs(dirs: string[], quiet = false): Promise<boolean> {
+    if (!dirs.length) return true;
+    let pending: Record<string, DirState> | undefined;
+    const jobs = dirs.map(async (dir) => {
+      const seq = ++this.nextListing;
+      this.dirSeq.set(dir, seq);
+      // Keep existing listings visible without invalidating the tree for a spinner it won't show.
+      if (!this.listings[dir]?.listing) {
+        pending ??= { ...this.listings };
+        pending[dir] = { listing: null, loading: true, error: null };
+      }
+      try {
+        const listing = await api.list(this.host, dir);
+        return { dir, seq, listing, error: null };
+      } catch (e) {
+        return { dir, seq, listing: null, error: errText(e) };
+      }
+    });
+    if (pending) this.listings = pending;
+    const results = (await Promise.all(jobs)).filter((r) => this.dirSeq.get(r.dir) === r.seq);
+    if (!results.length) return true; // superseded
+    const next = { ...this.listings };
+    let open: Set<string> | undefined;
+    for (const { dir, listing, error } of results) {
+      if (!listing && quiet && this.openDirs.has(dir)) {
+        // A remembered folder vanished.
+        (open ??= new Set(this.openDirs)).delete(dir);
+        delete next[dir];
+      } else {
+        next[dir] = { listing, loading: false, error };
+      }
+    }
+    if (open) this.openDirs = open;
+    for (const { dir } of results) this.dirSeq.delete(dir);
+    // Never evict a visible listing or an in-flight request. Keep only a
+    // bounded set of previously visited folders for instant reopening.
+    const cached = Object.keys(next);
+    let excess = cached.length - MAX_REMEMBERED_OPEN;
+    for (const dir of cached) {
+      if (excess <= 0) break;
+      if (dir === this.root || this.dirSeq.has(dir) || (this.openDirs.has(dir) && this.isUnderRoot(dir))) continue;
+      delete next[dir];
+      excess--;
+    }
+    this.listings = next;
+    return results.every((r) => r.listing !== null);
   }
 
   toggleDir(dir: string, open?: boolean) {
@@ -215,33 +266,32 @@ export class HostFiles {
     if (want) next.add(dir);
     else next.delete(dir);
     this.openDirs = next;
-    if (want && !this.listings[dir]?.listing) void this.loadDir(dir);
+    if (want && !this.listings[dir]?.listing && !this.listings[dir]?.loading) void this.loadDir(dir);
     this.onChange();
   }
 
   invalidateIndex() {
     this.indexSeq++;
+    this.index?.fuzzy.dispose();
     this.index = null;
-    this.indexJob = null;
-    this.indexJobRoot = null;
-    this.indexing = false;
+    this.hits = [];
+    this.building = this.filtering = false;
     this.indexError = null;
     this.indexTruncated = false;
   }
 
   async setRoot(dir: string, { refresh = false } = {}) {
+    if (this.root !== dir) this.invalidateSearch();
     this.root = dir;
     this.query = "";
-    this.hits = [];
-    this.selection = new Set();
-    this.anchor = null;
+    this.clearSelection();
     this.error = null;
     this.onChange();
     if (refresh) {
       await this.refresh();
     } else {
       this.invalidateIndex();
-      await this.loadDir(dir);
+      if ((await this.loadDir(dir)) && this.root === dir) await this.loadOpenDirs();
     }
   }
 
@@ -252,12 +302,12 @@ export class HostFiles {
       return;
     }
     this.invalidateIndex();
-    const dirs = [this.root, ...[...this.openDirs].filter((d) => d !== this.root && this.isUnderRoot(d))];
-    const ok = await this.loadDir(this.root);
-    if (!ok) return;
-    await Promise.all(dirs.slice(1).map((d) => this.loadDir(d, true)));
-    if ((this.git || this.gitError) && this.gitFor) void this.checkGit();
-    if (this.query.trim()) void this.runFind();
+    const root = this.root;
+    if (!(await this.loadDir(root)) || this.root !== root) return;
+    await this.loadOpenDirs(true);
+    if (this.root !== root) return;
+    if ((this.git || this.gitError) && this.gitFor === root) void this.checkGit(root);
+    if (this.query.trim() && !this.index) void this.runFind();
   }
 
   /** Reload the folder containing uploaded items, optionally expanding it when under `root`. */
@@ -270,84 +320,112 @@ export class HostFiles {
       this.onChange();
     }
     if (expand || this.listings[dir]) await this.loadDir(dir);
+    if (this.query.trim() && !this.index) void this.runFind();
   }
 
   // ------------------------------------------------------------ fuzzy find
 
   setQuery(q: string) {
     this.query = q;
+    // Enter must never open a hit from the previous query.
+    this.hits = [];
     if (!q.trim()) {
-      this.hits = [];
+      this.index?.fuzzy.dispose();
+      this.filtering = false;
       return;
     }
     void this.runFind();
   }
 
-  private async ensureIndex() {
-    const root = this.root;
-    if (!root) return;
-    if (this.index && this.index.root === root && Date.now() - this.index.at < INDEX_TTL) return;
-    if (this.indexJob && this.indexJobRoot === root) return this.indexJob;
-    const seq = ++this.indexSeq;
-    this.indexJobRoot = root;
-    this.indexing = true;
-    this.indexError = null;
-    const job = api
-      .find(this.host, root)
-      .then((r) => {
-        if (seq !== this.indexSeq || this.root !== root) return;
-        this.index = { root, paths: r.paths, at: Date.now() };
-        this.indexTruncated = r.truncated;
-      })
-      .catch((e) => {
-        if (seq !== this.indexSeq || this.root !== root) return;
-        this.indexError = errText(e);
-      })
-      .finally(() => {
-        if (seq === this.indexSeq) {
-          this.indexing = false;
-          this.indexJob = null;
-          this.indexJobRoot = null;
-        }
-      });
-    this.indexJob = job;
-    return job;
+  private filterIndex() {
+    const index = this.index;
+    const query = this.query;
+    if (!index || !query.trim()) return;
+    this.filtering = true;
+    index.fuzzy.filter(query, (hits) => {
+      this.filtering = false;
+      if (this.root === index.root && this.query === query) this.hits = hits;
+    });
   }
 
   private async runFind() {
     const root = this.root;
     if (!root) return;
-    const hadIndex = this.index !== null && this.index.root === root;
-    if (hadIndex) this.hits = fuzzyFilter(this.index!.paths, this.query);
-    await this.ensureIndex();
-    if (this.index && this.index.root === this.root && this.query.trim()) {
-      this.hits = fuzzyFilter(this.index.paths, this.query);
+    if (this.index?.root === root) {
+      const fresh = Date.now() - this.index.at < INDEX_TTL;
+      if (fresh || this.index.fuzzy.loaded) this.filterIndex();
+      if (fresh) return;
+    }
+    // One continuation per build, always filtering the latest query.
+    if (this.building) return;
+    const seq = ++this.indexSeq;
+    this.building = true;
+    this.indexError = null;
+    try {
+      const r = await api.find(this.host, root);
+      if (seq !== this.indexSeq || this.root !== root) return;
+      this.index?.fuzzy.dispose();
+      this.filtering = false;
+      this.hits = [];
+      const fuzzy = new FuzzyIndex(r.paths, () =>
+        new Worker(new URL("./fuzzy.worker.ts", import.meta.url), { type: "module" }),
+      );
+      this.index = { root, fuzzy, at: Date.now() };
+      this.indexTruncated = r.truncated;
+      this.filterIndex();
+    } catch (e) {
+      if (seq === this.indexSeq && this.root === root) this.indexError = errText(e);
+    } finally {
+      if (seq === this.indexSeq) this.building = false;
     }
   }
 
   // ---------------------------------------------------------------- search
 
+  /** Invalidate immediately, including during debounce and when leaving Search. */
+  invalidateSearch() {
+    if (this.searchTimer) clearTimeout(this.searchTimer);
+    this.searchTimer = null;
+    if (this.searchJob) void api.cancelSearch(this.host).catch(() => {});
+    this.searchJob = null;
+    this.searching = false;
+    this.searchResult = null;
+    this.searchError = null;
+  }
+
+  scheduleSearch() {
+    this.invalidateSearch();
+    if (this.search.query) this.searchTimer = setTimeout(() => void this.runSearch(), 350);
+  }
+
+  leaveSearch() {
+    if (this.searchTimer || this.searchJob) this.invalidateSearch();
+  }
+
   async runSearch() {
     const root = this.root;
     const opts = $state.snapshot(this.search) as SearchOpts;
-    if (!root || !opts.query) {
-      this.searchResult = null;
-      this.searchError = null;
-      return;
-    }
-    const seq = ++this.searchSeq;
+    if (!root || !opts.query) return this.invalidateSearch();
+    if (this.searchTimer) clearTimeout(this.searchTimer);
+    this.searchTimer = null;
+    const job = Symbol();
+    this.searchJob = job;
+    const current = () => job === this.searchJob && root === this.root && JSON.stringify(opts) === JSON.stringify(this.search);
     this.searching = true;
     this.searchError = null;
     try {
       const r = await api.search(this.host, root, opts);
-      if (seq !== this.searchSeq) return;
+      if (!current()) return;
       this.searchResult = r;
     } catch (e) {
-      if (seq !== this.searchSeq) return;
+      if (!current()) return;
       this.searchResult = null;
       this.searchError = errText(e);
     } finally {
-      if (seq === this.searchSeq) this.searching = false;
+      if (job === this.searchJob) {
+        this.searchJob = null;
+        this.searching = false;
+      }
     }
   }
 
@@ -358,6 +436,7 @@ export class HostFiles {
     const seq = ++this.gitSeq;
     this.gitLoading = true;
     this.gitError = null;
+    if (this.gitFor !== dir) this.git = null;
     this.gitFor = dir;
     try {
       const g = await api.gitStatus(this.host, dir);
@@ -381,11 +460,18 @@ export class HostFiles {
 
   /** A folder contains changes. */
   gitDirty(dir: string): boolean {
-    const g = this.git;
-    if (!g?.root) return false;
-    for (const c of g.changes) if (relativeTo(dir, c.path)) return true;
-    return false;
+    return this.dirtyDirs.has(dir);
   }
+
+  private dirtyDirs = $derived.by(() => {
+    const dirty = new Set<string>();
+    if (this.git?.root) {
+      for (const c of this.git.changes) {
+        for (let d = parentPath(c.path); d && !dirty.has(d); d = parentPath(d)) dirty.add(d);
+      }
+    }
+    return dirty;
+  });
 
   private gitIndex = $derived(new Map((this.git?.changes ?? []).map((c) => [c.path, c.status])));
 
@@ -420,6 +506,8 @@ export interface Viewer {
   /** Line to scroll to (1-based). */
   line?: number;
   tab?: "file" | "changes" | "history";
+  /** Git panel comparisons: HEAD ↔ index or index ↔ worktree. Omit for HEAD ↔ worktree. */
+  staged?: boolean;
 }
 
 export interface Transfer {
@@ -460,6 +548,7 @@ export class FilesState {
   /** Folder getting a new subfolder (inline name prompt). */
   mkdir = $state<{ host: string; dir: string } | null>(null);
   private saved: Record<string, SavedHostFiles> = {};
+  private uploadSeq = 0;
   private recentUploadTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private persist: () => void) {}
@@ -521,20 +610,13 @@ export class FilesState {
     if (!m || !name?.trim()) return;
     await api.mkdir(m.host, m.dir, name.trim());
     const f = this.of(m.host);
-    if (m.dir !== f.root && !f.openDirs.has(m.dir)) {
-      const next = new Set(f.openDirs);
-      next.add(m.dir);
-      f.openDirs = next;
-      this.persist();
-    }
-    f.invalidateIndex();
-    await f.loadDir(m.dir);
+    await f.reloadFolder(m.dir, true);
   }
 
   // ------------------------------------------------------------- transfers
 
   markUploaded(host: string, dir: string, destPaths: string[]) {
-    const nextSeq = (this.recentUpload?.seq ?? 0) + 1;
+    const nextSeq = ++this.uploadSeq;
     this.recentUpload = { host, dir, paths: new Set(destPaths), seq: nextSeq };
     if (this.recentUploadTimer) clearTimeout(this.recentUploadTimer);
     this.recentUploadTimer = setTimeout(() => {
@@ -546,16 +628,18 @@ export class FilesState {
    * Copy `sources` from `from` into folder `destDir` on `to` (one side is
    * this computer). `destName` renames a single source.
    */
-  transfer(host: string, kind: "up" | "down", from: string, to: string, sources: string[], destDir: string, destName: string | null, onDone?: (ok: boolean) => void) {
+  transfer(
+    host: string, kind: "up" | "down", from: string, to: string, sources: string[],
+    destDir: string, destName: string | null, approved: string[], onDone?: (ok: boolean) => void,
+  ) {
     const id = `tr-${Date.now().toString(36)}-${seq++}`;
     const label = sources.length === 1 ? (destName ?? baseName(sources[0])) : `${sources.length} items`;
     const t: Transfer = { id, host, dir: kind, label, target: destDir, done: 0, total: 0, files: 0, file: "", state: "running" };
     this.transfers.push(t);
-    const find = () => this.transfers.find((x) => x.id === id);
+    const x = this.transfers[this.transfers.length - 1];
     const ch = new Channel<TransferEvent>();
-    ch.onmessage = (ev) => {
-      const x = find();
-      if (!x) return;
+    const handle = (ev: TransferEvent) => {
+      if (x.state !== "running") return;
       if (ev.type === "progress") {
         x.done = ev.done;
         x.total = ev.total;
@@ -572,13 +656,10 @@ export class FilesState {
         onDone?.(false);
       }
     };
-    api.transfer(id, from, to, sources, destDir, destName, ch).catch((e) => {
-      const x = find();
-      if (x && x.state === "running") {
-        x.state = "error";
-        x.error = errText(e);
-      }
-    });
+    ch.onmessage = handle;
+    // The command may reject before its terminal channel event arrives.
+    api.transfer(id, from, to, sources, destDir, destName, ch, approved)
+      .catch((e) => handle({ type: "error", message: errText(e) }));
   }
 
   cancelTransfer(id: string) {

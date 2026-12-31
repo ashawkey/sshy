@@ -6,16 +6,20 @@
 
   const list = $derived(app.files.transfers);
 
-  function openTarget(host: string, dir: string) {
+  async function openTarget(host: string, dir: string) {
     if (app.selected !== host) app.selectHost(host);
     const f = app.files.of(host);
     f.view = "files";
-    if (f.root && f.isUnderRoot(dir)) {
-      if (dir !== f.root && !f.openDirs.has(dir)) f.toggleDir(dir, true);
-      app.files.revealTarget = { host, path: dir, seq: (app.files.revealTarget?.seq ?? 0) + 1 };
-    } else {
-      void f.setRoot(dir);
+    f.setQuery("");
+    if (!f.isUnderRoot(dir)) {
+      await f.setRoot(dir);
+    } else if (dir !== f.root) {
+      // Reveal expands and loads the ancestors; also open the destination itself.
+      await app.revealInFiles(host, dir);
+      if (!f.error && !f.openDirs.has(dir)) f.toggleDir(dir, true);
+      return;
     }
+    app.files.revealTarget = { host, path: dir, seq: (app.files.revealTarget?.seq ?? 0) + 1 };
   }
 </script>
 

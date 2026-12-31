@@ -12,6 +12,7 @@ export function parseCsv(text: string, delim = ",", maxRows = 1000): Table {
   let field = "";
   let quoted = false;
   let i = 0;
+  let rowStart = 0;
   const n = text.length;
   const endRow = () => {
     row.push(field);
@@ -43,12 +44,13 @@ export function parseCsv(text: string, delim = ",", maxRows = 1000): Table {
     } else if (c === "\n" || c === "\r") {
       if (c === "\r" && text[i + 1] === "\n") i++;
       endRow();
+      rowStart = i + 1;
       if (rows.length >= maxRows) return { rows, truncated: i + 1 < n };
     } else {
       field += c;
     }
     i++;
   }
-  if (field !== "" || row.length) endRow();
+  if (rowStart < n) endRow();
   return { rows, truncated: false };
 }

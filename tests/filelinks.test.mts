@@ -104,6 +104,10 @@ t("windows paths", found("C:\\Users\\me\\proj\\main.rs:12:4 .\\src\\lib.rs", tru
   "C:\\Users\\me\\proj\\main.rs:12",
   ".\\src\\lib.rs",
 ]);
+t("windows forward-slash drive preserved", found("D:/project/main.rs:12 gpu:/project/main.rs:13", true), ["D:/project/main.rs:12", "/project/main.rs:13"]);
+t("windows drive resolves", resolveFileCandidates("D:/project/main.rs", "C:\\work", null), ["D:\\project\\main.rs"]);
+t("posix backslash in tilde path", normalizePath("~/proj/a\\b"), "~/proj/a\\b");
+t("posix backslash in workdir", resolveFileCandidates("x.rs", "/tmp/foo\\", null), ["/tmp/foo\\/x.rs"]);
 t("exact slice offsets", (() => {
   const line = "  see (src/app.ts:10) ok";
   const [c] = findFileCandidates(line);
@@ -174,6 +178,50 @@ shouldFail = false;
 cache.resetError();
 const afterReset = await cache.resolve(["/w.py"]);
 t("resetError resumes", afterReset?.[0]?.path, "/w.py");
+
+// More than 64 uncached candidates must be split, not cached as misses.
+calls = [];
+const many = Array.from({ length: 131 }, (_, i) => `/${i}.py`);
+const batched = await cache.resolve([...many, many[0]]);
+t("bounded stat batches", calls.map((b) => b.length), [64, 64, 3]);
+t("batch order and duplicates", batched?.map((s) => s?.path), [...many, many[0]]);
+t("last batch cached", cache.peek(many[130]), stat(many[130]));
+const short = new FileStatCache(async () => [null]);
+t("short response rejected", await short.resolve(["/a", "/b"]), null);
+t("no invented miss", short.peek("/b"), undefined);
+
+// Different paths arriving during an active request share the next dispatch.
+calls = [];
+const first = slowCache.resolve(["/one"]);
+const second = slowCache.resolve(["/two"]);
+const third = slowCache.resolve(["/two", "/three"]);
+t("one active batch", calls, [["/one"]]);
+await Promise.all([first, second, third]);
+t("coalesced queued hovers", calls, [["/one"], ["/two", "/three"]]);
+calls = [];
+shouldFail = true;
+t("failure drains queue", await Promise.all([cache.resolve(["/first"]), cache.resolve(["/next"])]), [null, null]);
+t("queued hover respects backoff", calls, [["/first"]]);
+const partial = new FileStatCache(async (batch) => {
+  if (batch.includes("/bad")) throw new Error("failed second batch");
+  return batch.map(stat);
+});
+const [valid, failed] = await Promise.all([partial.resolve(["/ok"]), partial.resolve(["/bad"])]);
+t("later failure preserves successful batch", [valid, failed, partial.peek("/ok")], [[stat("/ok")], null, stat("/ok")]);
+
+for (const reject of [false, true]) {
+  const old = Promise.withResolvers<ReturnType<typeof stat>[]>();
+  let attempts = 0;
+  const resumed = new FileStatCache((paths) => ++attempts === 1 ? old.promise : Promise.resolve(paths.map(stat)));
+  const stale = resumed.resolve(["/same"]);
+  const queued = resumed.resolve(["/other"]);
+  resumed.clear();
+  const fresh = resumed.resolve(["/same"]);
+  if (reject) old.reject(new Error("pre-resume failure"));
+  else old.resolve([stat("/stale")]);
+  t(`clear detaches pending (${reject})`, await Promise.all([stale, queued, fresh]), [null, null, [stat("/same")]]);
+  t(`clear isolates cache (${reject})`, [attempts, resumed.peek("/same"), resumed.isBackedOff()], [2, stat("/same"), false]);
+}
 
 console.log(fail ? `${fail} failed` : "all passed");
 if (fail) process.exit(1);

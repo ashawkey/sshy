@@ -234,6 +234,11 @@ export function restoreSession(saved: StoredSession): {
     const ok = want === TUNNELS_TAB || tabs.some((t) => t.id === want && t.host === host);
     activeByHost[host] = ok ? want! : tabs.find((t) => t.host === host)!.id;
   }
+  // Closing the selected host's last pane intentionally leaves the pinned
+  // tab active. Restoring that selection must not initiate a new SSH session.
+  if (saved.selected && saved.activeByHost?.[saved.selected] === TUNNELS_TAB) {
+    activeByHost[saved.selected] = TUNNELS_TAB;
+  }
   return { terms, tabs, activeByHost };
 }
 

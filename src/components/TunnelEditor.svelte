@@ -11,6 +11,7 @@
   let previewError = $state("");
   let saveError = $state("");
   let saving = $state(false);
+  let form: HTMLFormElement;
 
   // svelte-ignore state_referenced_locally
   const isNew = !def.id;
@@ -44,33 +45,50 @@
   function normalized(): TunnelDef {
     const out = $state.snapshot(d) as TunnelDef;
     const num = (v: unknown) => (v === "" || v == null || Number.isNaN(Number(v)) ? null : Number(v));
+    out.host = out.host.trim();
     out.listenPort = num(out.listenPort);
     out.after = out.after || null;
-    out.targetPort = num(out.targetPort) ?? (out.kind === "local" || out.kind === "remote" ? out.listenPort : null);
+    if (out.kind === "custom") out.bind = null;
+    else out.command = null;
+    if (out.kind === "local" || out.kind === "remote") {
+      out.targetPort = num(out.targetPort) ?? out.listenPort;
+    } else {
+      out.targetHost = null;
+      out.targetPort = null;
+    }
     return out;
   }
 
   // Live command preview from the backend (same builder that runs it).
   $effect(() => {
     const snapshot = normalized();
+    let cancelled = false;
     const t = setTimeout(async () => {
       try {
-        preview = await api.tunnelPreview(snapshot);
+        const result = await api.tunnelPreview(snapshot);
+        if (cancelled) return;
+        preview = result;
         previewError = "";
       } catch (e) {
+        if (cancelled) return;
         preview = "";
         previewError = String(e);
       }
     }, 150);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   });
 
   async function save() {
+    if (saving) return;
+    const editing = app.editing;
     saving = true;
     saveError = "";
     try {
       await app.saveTunnel(normalized());
-      app.editing = null;
+      if (app.editing === editing) app.editing = null;
     } catch (e) {
       saveError = String(e);
     } finally {
@@ -80,7 +98,10 @@
 
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape") app.editing = null;
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void save();
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+      e.preventDefault();
+      if (!saving && !e.repeat) form.requestSubmit();
+    }
   }
 </script>
 
@@ -88,6 +109,7 @@
 
 <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && (app.editing = null)}>
   <form
+    bind:this={form}
     class="dialog"
     onsubmit={(e) => {
       e.preventDefault();

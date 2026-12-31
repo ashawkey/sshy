@@ -1,4 +1,4 @@
-import { fuzzyFilter, fuzzyMatch, markRuns, rangeRuns } from "../src/lib/fuzzy.ts";
+import { FuzzyIndex, fuzzyFilter, fuzzyMatch, markRuns, preparePath, rangeRuns, type FuzzyHit } from "../src/lib/fuzzy.ts";
 import { diffRows, foldRows, diffStats, splitRows } from "../src/lib/diff.ts";
 import { parseCsv } from "../src/lib/csv.ts";
 import { languageFor, fileIcon, formatSize, csvDelimiter } from "../src/lib/filetype.ts";
@@ -17,6 +17,47 @@ t("no match", fuzzyMatch("src/main.ts", "xyz"), null);
 t("file name first", fuzzyFilter(["app/main.rs", "src/app.ts", "a/p/p.txt"], "app").map((h) => h.path)[0], "src/app.ts");
 t("limit", fuzzyFilter(["a1", "a2", "a3"], "a", 2).length, 2);
 t("empty query", fuzzyMatch("x", "")?.positions, []);
+t("zero limit", fuzzyFilter(["abc"], "a", 0), []);
+t("folded positions stay in original path", fuzzyMatch("İx", "x")?.positions, [1]);
+t("folded query maps once per character", fuzzyMatch("İ/İx", "İx")?.positions, [2, 3]);
+t("match in basename after many starts", fuzzyMatch("aaaaaaaaaa/abc", "abc")?.positions, [11, 12, 13]);
+t("astral highlight", markRuns("x😀", [1]), [{ text: "x", hit: false }, { text: "😀", hit: true }]);
+const paths = Array.from({ length: 300 }, (_, i) => `${i % 3 ? "src" : "lib"}/${300 - i}/file${i}.ts`);
+const index = paths.map(preparePath);
+for (const q of ["f", "s T", "i1", "zz"]) {
+  const ranked = paths.flatMap((p) => fuzzyMatch(p, q) ?? [])
+    .sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  t(`bounded index matches full ranking: ${q}`, fuzzyFilter(index, q), ranked.slice(0, 50));
+}
+
+// Delay replies to exercise typing, cancellation and index reuse deterministically.
+const sent: (string | string[])[] = [];
+let stopped = 0;
+const worker = {
+  postMessage: (data: string | string[]) => sent.push(data),
+  onmessage: (_event: { data: FuzzyHit[] }) => {},
+  terminate: () => stopped++,
+};
+const large = [...paths, ...Array(6_000).fill("other.txt")];
+const remote = new FuzzyIndex(large, () => worker as unknown as Worker);
+const results: FuzzyHit[][] = [];
+const collect = (hits: FuzzyHit[]) => results.push(hits);
+new FuzzyIndex(paths, () => worker as unknown as Worker).filter("i1", collect);
+t("small index answers synchronously without a worker", [results.pop(), sent], [fuzzyFilter(paths, "i1"), []]);
+for (const q of ["f", "fi", "file1"]) remote.filter(q, collect);
+t("send paths once and one query at a time", [JSON.stringify(sent[0]) === JSON.stringify(large), sent.slice(1)], [true, ["f"]]);
+worker.onmessage({ data: fuzzyFilter(index, "f") });
+t("skip superseded reply and intermediate query", [results, sent.slice(1)], [[], ["f", "file1"]]);
+worker.onmessage({ data: fuzzyFilter(index, "file1") });
+t("publish latest ranking", results.pop(), fuzzyFilter(large, "file1"));
+remote.filter("i1", collect);
+t("reuse worker index", sent.slice(1), ["f", "file1", "i1"]);
+remote.dispose();
+worker.onmessage({ data: fuzzyFilter(index, "i1") });
+t("discard late reply after disposal", [stopped, remote.loaded, results], [1, false, []]);
+new FuzzyIndex(large, () => { throw Error("worker unavailable"); }).filter("f", collect);
+t("worker fallback preserves ordering", results.pop(), fuzzyFilter(large, "f"));
+
 t("runs", markRuns("abc", [1]), [{ text: "a", hit: false }, { text: "b", hit: true }, { text: "c", hit: false }]);
 t("range runs", rangeRuns("hello world", [[6, 11]]), [{ text: "hello ", hit: false }, { text: "world", hit: true }]);
 
@@ -58,6 +99,12 @@ t("relative", [relativeTo("/a", "/a/b/c"), relativeTo("/a", "/a"), relativeTo("/
 t("base", [baseName("/a/b.txt"), baseName("/"), baseName("C:\\x\\y")], ["b.txt", "/", "y"]);
 t("parent", [parentPath("/a/b"), parentPath("/a"), parentPath("/"), parentPath("C:\\x"), parentPath("C:\\")], ["/a", "/", null, "C:\\", null]);
 t("tilde", [tildePath("/home/me/x", "/home/me"), tildePath("/etc", "/home/me")], ["~/x", "/etc"]);
+t("posix literal backslash", [baseName("/a/b\\c"), baseName("b\\c"), parentPath("/a/b\\c")], ["b\\c", "b\\c", "/a"]);
+t("posix trailing backslash", [joinPath("/a\\", "b"), baseName("/a\\"), relativeTo("/a\\", "/a\\/b"), relativeTo("/a", "/a\\b")],
+  ["/a\\/b", "a\\", "b", null]);
+t("posix display leaf", splitDisplayPath("~/proj/a\\b"), { prefix: "~/proj", leaf: "/a\\b" });
+t("windows relative display", splitDisplayPath("proj\\src", true), { prefix: "proj", leaf: "\\src" });
+t("windows mixed separators", relativeTo("D:/work", "D:\\work\\file.rs"), "file.rs");
 t("crumbs posix", pathCrumbs("/home/me/proj"), [
   { label: "/", path: "/" },
   { label: "home", path: "/home" },
