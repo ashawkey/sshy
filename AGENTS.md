@@ -22,7 +22,7 @@ src-tauri/                  Rust backend (Tauri 2)
   tauri.conf.json           window, bundle (version lives here), macOS traffic-light position
 src/                        Svelte 5 frontend
   main.ts                   entry: applies theme + platform attribute before first paint
-  App.svelte                layout, terminal slots, connection/exit overlays, global shortcuts
+  App.svelte                layout, terminal slots, reconnect countdown timer, global shortcuts
   app.css                   design tokens (light/dark), glass surfaces, shared controls
   components/               Sidebar, TabBar + TabStrip, Panes, TunnelsPanel, TunnelEditor, SearchBar,
                             QuickSwitcher, ContextMenu, Icon
@@ -184,7 +184,7 @@ run locally), anything else an ssh alias (`Fs::Remote`). Both sides share limits
 
 **State** — `lib/app.svelte.ts` exports a single `AppState` (`app`) built on Svelte 5 runes. `TermSession`
 objects (xterm instances) live in a plain `Map`, outside reactivity; reactive `TermInfo` records (`app.terms`)
-mirror what the UI needs (`state`, `title`, `proc`, `cwd`, `detail`). The local host is the key `@local`, and
+mirror what the UI needs (`state`, `title`, `proc`, `cwd`, `hoveredLink`). The local host is the key `@local`, and
 the pinned tunnels tab is `@tunnels`.
 
 **Tabs and split panes** — there is one top bar per host: the pinned persistent-commands tab, then the host's
@@ -207,14 +207,14 @@ tabs or re-splitting never re-creates a terminal. Only visible terminals hold a 
 - web links (`http:`/`https:` via `safeWebUrl`) work for both plain URLs (`WebLinksAddon`) and OSC 8
   hyperlinks (`Terminal` `linkHandler`, used by Markdown renderers / Claude Code / git; without `linkHandler`,
   xterm falls back to `confirm()` + `window.open()`, which WKWebView blocks). Left-click without a selection
-  opens via the opener plugin; hovering shows a `.term-link-tip` URL preview; right-clicking opens the glass
+  opens via the opener plugin; hovering previews the URL in `TabBar.svelte`; right-clicking opens the glass
   `ContextMenu` with Open Link / Copy Link;
 - file links (`lib/filelinks.ts`) work for both OSC 8 `file://` hyperlinks and plain-text file paths (absolute,
   `~/…`, or relative to `TermSession.workdir`, with optional `:line[:col]` / `(line,col)` / `#Lline` / `, line N`
   suffixes). A custom `ILinkProvider` (registered after `WebLinksAddon`) validates candidates against the
   terminal's host via batched `files_stat_many` with a per-host TTL + error-backoff cache (`FileStatCache`),
-  ignoring directories and non-existent paths. Left-clicking opens the file directly in `FileViewer` (jumping to
-  the line if present); hovering shows the resolved path in `.term-link-tip`; right-clicking offers Preview File,
+  ignoring directories and non-existent paths. Shift+click opens `FileViewer` at the given line, if any;
+  hovering shows the path in the tab bar (`.term-link-tip`); right-clicking offers Preview File,
   Reveal in Files, and Copy Path. Non-HTTP schemes other than validated `file://` (e.g. `javascript:`) stay
   disabled and `file://` is never passed to the system opener;
 - opaque light/dark palettes; `watchTheme` swaps them live;
@@ -267,7 +267,8 @@ the prompt's directory (`promptCwd`); the fallback is the OSC title, then the ho
 - `system-resumed` and the browser `online` event immediately fire pending backoff timers for hosts still
   `retrying` (without resetting `failures`), and never revive `failed` hosts so background wake/network events
   cannot loop forever.
-- Any other exit code is the remote shell's own exit, which shows the exit bar with no automatic retry.
+- Any other exit code is the remote shell's own exit, with no automatic retry. `TermSession` prints the
+  Enter prompt inline: Enter reconnects one exited session or all waiting sessions of a failed host.
 
 **Sidebar** — groups are derived, not stored: *Connected* = hosts with open tabs. The user's order is one
 global list (`hostOrder`, saved in the layout); `moveWithinGroup` lets members of a group swap the slots they
@@ -367,6 +368,7 @@ Chrome. With the dev server running, open `http://localhost:1420/preview.html?�
 | `split=1` | `t1` and `t2` are panes of one tab |
 | `minimal=1` | only tab `t1` and no tunnels (the README / site screenshot) |
 | `test=keys` / `ime` / `links` / `menu` / `drag` / `title` / `input` / `zoom` / `split` / `files` | scripted checks that append JSON results to the DOM |
+| `test=reconnect` with `exit=42` or `fail=gpu-node-01&failn=8` | inline prompt and Enter retry scope (`#reconnecttest`, allow 20 s for retries) |
 | `test=selection` | OSC 777, clipboard ordering and reconnect checks (`#selectiontest`); keep the page focused, or enable CDP `Emulation.setFocusEmulationEnabled` in headless Chrome |
 | `report=<ms>` | dump host reconnect state, spawn timings, `app.problems` and app-icon calls after that time |
 | `files=1` | open the file panel (mock tree under `/home/dev/projects/diffusion`) |

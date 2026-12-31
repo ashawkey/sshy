@@ -629,73 +629,101 @@ if (q.get("test") === "links") setTimeout(async () => {
     "see [site](https://example.com/plain)\r\n" +
     "\x1b]8;;file://gpu-node-01/home/dev/projects/diffusion/eval.py\x07eval.py\x1b]8;;\x07\r\n" +
     "error in train.py:8: oops\r\n" +
-    "configs  logs/train.log  /home/dev/projects/diffusion/README.md\r\n"
+    "configs  logs/train.log  /home/dev/projects/diffusion/README.md\r\n" +
+    "\x1b]8;;file:///home/dev/projects/diffusion/metrics.csv\x07metrics\x1b]8;;\x07\r\n"
   );
   await sleep(150);
   const screen = document.querySelector('.slot[style*="block"] .xterm-screen');
-  const tip = document.querySelector('.slot[style*="block"] .term-link-tip');
+  const tip = () => document.querySelector('.term-link-tip .target')?.textContent ?? null;
   const r = screen.getBoundingClientRect();
   const cw = r.width / s1.term.cols;
   const ch = r.height / s1.term.rows;
   const pt = (col, row) => ({ clientX: r.left + (col + 0.5) * cw, clientY: r.top + (row + 0.5) * ch });
   const move = (col, row) => screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, ...pt(col, row) }));
-  const click = (col, row, button = 0) => {
-    const p = pt(col, row);
-    screen.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button, ...p }));
-    screen.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button, ...p }));
+  const mouse = (type, col, row, button, shiftKey) => screen.dispatchEvent(new MouseEvent(type, {
+    bubbles: true, cancelable: true, detail: 1, button, shiftKey, ...pt(col, row),
+  }));
+  const click = (col, row, button = 0, shiftKey = false) => {
+    mouse("mousedown", col, row, button, shiftKey);
+    mouse("mouseup", col, row, button, shiftKey);
   };
   window.__opened = [];
   // Row 0: OSC 8 web link ("Example Docs" -> https://example.com/docs)
   move(3, 0); await sleep(50);
-  const oscTip = tip.classList.contains("show") ? tip.textContent : null;
+  const oscTip = tip();
   click(3, 0, 2); await sleep(30); // right-click must NOT open
   const afterRightClick = [...window.__opened];
   click(3, 0, 0); await sleep(30); // left-click opens
   const afterOscClick = [...window.__opened];
   // Row 1: OSC 8 missing file:// link must NOT open or show tip
   move(3, 1); await sleep(60);
-  const missingFileTip = tip.classList.contains("show") ? tip.textContent : null;
-  click(3, 1, 0); await sleep(30);
+  const missingFileTip = tip();
+  click(3, 1, 0, true); await sleep(30);
   const afterMissingFileClick = { opened: [...window.__opened], viewer: window.__app.files.viewer };
   // Row 2: plain Markdown URL ("see [site](https://example.com/plain)")
   move(15, 2); await sleep(50);
-  const plainTip = tip.classList.contains("show") ? tip.textContent : null;
+  const plainTip = tip();
   click(15, 2, 0); await sleep(30);
   const afterPlainClick = [...window.__opened];
   // Row 3: OSC 8 existing file:// link opens preview viewer (never openUrl)
   move(3, 3); await sleep(60);
-  const oscFileTip = tip.classList.contains("show") ? tip.textContent : null;
-  click(3, 3, 0); await sleep(60);
+  const oscFileTip = tip();
+  click(3, 3); await sleep(60);
+  const oscIgnoredClick = !window.__app.files.viewer;
+  click(3, 3, 0, true); await sleep(60);
   const oscFileViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
   window.__app.files.closeViewer(); await sleep(30);
   // Row 4: plain relative file with :line ("error in train.py:8: oops")
   move(12, 4); await sleep(60);
-  const relTip = tip.classList.contains("show") ? tip.textContent : null;
-  click(12, 4, 0); await sleep(60);
+  const relTip = tip();
+  const barTip = document.querySelector('.term-link-tip');
+  const outsideTerminal = barTip?.getBoundingClientRect().bottom <= r.top;
+  const hint = barTip?.querySelector('.hint')?.textContent;
+  if (q.get("hold")) return;
+  click(12, 4); await sleep(30);
+  const relIgnoredClick = !window.__app.files.viewer;
+  s1.term.select(0, 4, 5);
+  click(12, 4, 0, true); await sleep(30);
+  const keptSelection = !window.__app.files.viewer && s1.term.hasSelection();
+  s1.term.clearSelection();
+  mouse("mousedown", 12, 4, 0, true);
+  move(15, 4); move(12, 4);
+  mouse("mouseup", 12, 4, 0, true); await sleep(30);
+  const ignoredDrag = !window.__app.files.viewer;
+  // An earlier click leaves an invisible selection anchor in xterm.
+  move(2, 4); click(2, 4); move(12, 4); await sleep(60);
+  mouse("mousedown", 12, 4, 0, true); await sleep(80);
+  mouse("mouseup", 12, 4, 0, true); await sleep(60);
   const relViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
   window.__app.files.closeViewer(); await sleep(30);
   // Row 5: dir ("configs") ignored; subdir ("logs/train.log") and absolute ("/home/dev/.../README.md") work
   move(2, 5); await sleep(60);
-  const dirTip = tip.classList.contains("show") ? tip.textContent : null;
+  const dirTip = tip();
   move(12, 5); await sleep(60);
-  const subTip = tip.classList.contains("show") ? tip.textContent : null;
+  const subTip = tip();
   move(35, 5); await sleep(60);
-  const absTip = tip.classList.contains("show") ? tip.textContent : null;
-  click(35, 5, 0); await sleep(60);
+  const absTip = tip();
+  click(35, 5, 0, true); await sleep(60);
   const absViewer = window.__app.files.viewer ? { ...window.__app.files.viewer } : null;
   window.__app.files.closeViewer(); await sleep(30);
-  // Move to empty area -> tip hides
-  move(3, 7); await sleep(50);
-  const tipAfterLeave = tip.classList.contains("show");
+  // Click an uncached OSC 8 link immediately, before its stat resolves, then move away.
+  // An app using mouse reporting must not also receive the preview gesture.
+  await new Promise((resolve) => s1.term.write("\x1b[?1000;1006h", resolve));
+  window.__writes = [];
+  move(3, 6); click(3, 6, 0, true); move(3, 7); await sleep(60);
+  const fastViewer = window.__app.files.viewer?.path;
+  const noMouseReport = !window.__writes.length;
+  window.__app.files.closeViewer(); await sleep(50);
+  const tipAfterLeave = !!tip();
   const out = document.createElement("pre"); out.id = "linktest";
   out.textContent = JSON.stringify({
     oscTip, afterRightClick, afterOscClick,
     missingFileTip, afterMissingFileClick,
     plainTip, afterPlainClick,
-    oscFileTip, oscFileViewer,
-    relTip, relViewer,
+    oscFileTip, oscIgnoredClick, oscFileViewer,
+    relTip, hint, outsideTerminal, relIgnoredClick, keptSelection, ignoredDrag, relViewer,
     dirTip, subTip, absTip, absViewer,
-    tipAfterLeave,
+    fastViewer, noMouseReport, tipAfterLeave,
     openedCount: window.__opened.length,
   });
   document.body.appendChild(out);
@@ -790,6 +818,28 @@ if (q.get("test") === "drag") setTimeout(async () => {
   document.body.appendChild(out);
 }, 1500);
 if (q.get("exit")) setTimeout(() => window.__chs["t1"].onmessage({ type: "exit", code: Number(q.get("exit")) }), 1200);
+if (q.get("test") === "reconnect" && q.get("exit")) setTimeout(() => {
+  const term = window.__app.sessions.get("t1").term;
+  term.write("line\r\n".repeat(term.rows + 5), () => term.scrollToTop());
+}, 900);
+if (q.get("test") === "reconnect") setTimeout(async () => {
+  const s = window.__app.sessions.get("t1");
+  const ch = window.__chs.t1;
+  const other = window.__chs.t2;
+  const buffer = s.term.buffer.active;
+  const text = Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i).translateToString(true)).join("");
+  const prompt = text.match(/\[[^\[]+press Enter to reconnect\]/g);
+  const overlay = !!document.querySelector(".conn-card, .term-exited");
+  const atBottom = buffer.viewportY === buffer.baseY;
+  s.term.textarea.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true,
+  }));
+  await new Promise((r) => setTimeout(r, 200));
+  const out = document.createElement("pre"); out.id = "reconnecttest";
+  out.textContent = JSON.stringify({ prompt, overlay, atBottom, retried: window.__chs.t1 !== ch,
+    retriedOther: window.__chs.t2 !== other, state: s.state });
+  document.body.appendChild(out);
+}, q.get("fail") ? 18000 : 1500);
 if (q.get("test") === "title") setTimeout(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const tab = () => window.__app.terms.find((t) => t.id === "t1");

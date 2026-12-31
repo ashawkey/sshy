@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app, LOCAL, TUNNELS_TAB } from "../lib/app.svelte";
+  import { splitDisplayPath, tildePath } from "../lib/paths";
   import Icon from "./Icon.svelte";
   import TabStrip from "./TabStrip.svelte";
 
@@ -8,6 +9,7 @@
     app.tunnels.some((t) => t.enabled && ["retrying", "error"].includes(app.statuses[t.id]?.state ?? "")),
   );
   const failed = $derived(app.tunnels.some((t) => t.enabled && app.statuses[t.id]?.state === "error"));
+  const link = $derived(app.terms.find((t) => t.hoveredLink && app.visible.has(t.id))?.hoveredLink);
   const mac = $derived(app.platform === "macos");
   const splitRight = $derived(mac ? "⌘D" : "Ctrl+Shift+D");
   const splitDown = $derived(mac ? "⇧⌘D" : "Ctrl+Shift+E");
@@ -37,7 +39,23 @@
     {/if}
   </button>
 
-  <TabStrip />
+  <div class="tabs">
+    <TabStrip />
+    {#if link && !app.files.viewer && !app.contextMenu}
+      <div class="term-link-tip">
+        <Icon name={link.kind === "file" ? "file" : "link"} size={14} />
+        {#if link.kind === "file"}
+          {@const path = splitDisplayPath(tildePath(link.path, app.files.hosts[app.selected]?.home ?? null))}
+          <span class="target mono">
+            <span>{path.prefix}</span><span class="leaf">{path.leaf}{link.line ? `:${link.line}` : ""}</span>
+          </span>
+          <span class="hint">Shift+click <span>to preview</span></span>
+        {:else}
+          <span class="target mono"><span>{link.url}</span></span>
+        {/if}
+      </div>
+    {/if}
+  </div>
 
   {#if app.activeTab}
     <div class="split-actions">
@@ -91,6 +109,60 @@
   }
   .sidebar-btn {
     margin-right: 2px;
+  }
+  .tabs {
+    position: relative;
+    container-type: inline-size;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+  }
+  /* Reuse the tab strip temporarily; never cover terminal output or resize the grid. */
+  .term-link-tip {
+    position: absolute;
+    inset: 6px 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    border-radius: 11px;
+    background: var(--popover);
+    border: 1px solid var(--line);
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    pointer-events: none;
+    animation: show-tip 0.1s 0.3s backwards;
+  }
+  @keyframes show-tip {
+    from { opacity: 0; }
+  }
+  .term-link-tip :global(svg) {
+    flex: none;
+  }
+  .target {
+    display: flex;
+    min-width: 0;
+  }
+  .target span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .leaf {
+    flex: none;
+    max-width: 100%;
+    color: var(--text);
+  }
+  .hint {
+    margin-left: auto;
+  }
+  @container (max-width: 340px) {
+    .hint span { display: none; }
+  }
+  @container (max-width: 200px) {
+    .hint { display: none; }
   }
   .pinned {
     position: relative;

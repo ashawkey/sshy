@@ -150,11 +150,12 @@ marked urgent on Linux. The mark goes away once the problem is fixed.
 
 When an ssh connection drops, sshy reconnects that host's terminals by itself, after 1, 5 and 10 seconds. The
 terminal shows ssh's error message, a countdown and **Reconnect now**. After 3 failed retries sshy stops and
-waits — the host's tab count turns red in the sidebar — until you click **Reconnect** (or press Enter in the
-terminal). Waking from sleep or regaining the network runs any pending retry right away without restarting
-hosts that already stopped.
+the host's tab count turns red in the sidebar. Press **Enter** in any waiting terminal to reconnect all waiting
+sessions on that host. Waking from sleep or regaining the network runs any pending retry right away without
+restarting hosts that already stopped.
 
-If you end a session yourself (`exit`), the tab stays open with a **Reconnect** button.
+If you end a session yourself (`exit`), the tab stays open. Press **Enter** to reconnect just that session
+or restart a local shell.
 
 ### Sessions and history
 
@@ -191,7 +192,11 @@ shell).
 | New line without submitting (Claude Code, Codex, …) | `Shift+Enter` |
 | Reorder hosts | drag, or `Alt+↑` / `Alt+↓` |
 
-Programs in the terminal (tmux, vim, …) can copy to your clipboard with OSC 52, and links open in your browser.
+Hover over a file path or web link in the terminal to see its destination in the tab bar. **Shift+click** a
+file path to preview it (including the line number if given), or right-click and choose **Preview File**.
+Web links still open in your browser with a single click.
+
+Programs in the terminal (tmux, vim, …) can copy to your clipboard with OSC 52.
 
 **Full-screen editors.** In editors that announce the private OSC 777 selection protocol, such as `ji`,
 `⌘C` or `Ctrl+Shift+C` can copy the original text, including tabs and lines outside the viewport.

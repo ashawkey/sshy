@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type HostEntry, type TunnelDef, type TunnelStatus, type PtyTarget } from "./api";
-import { TermSession, historyKey, type ConnState, type StateDetail } from "./terminal";
+import { TermSession, historyKey, type ConnState } from "./terminal";
 import { applyTheme, loadTheme, nextTheme, watchTheme, type ThemeChoice } from "./theme";
 import { dirLabel } from "./command";
 import { loadFontSize, saveFontSize, stepFontSize } from "./fontsize";
@@ -57,8 +57,8 @@ export interface TermInfo {
   /** Shell's working directory, saved so a restored tab starts there. */
   workdir?: string;
   state: ConnState;
-  /** Extra state info, e.g. exit code. */
-  detail?: StateDetail;
+  /** Validated link under the pointer, shown in the tab bar. */
+  hoveredLink?: TerminalLink | null;
 }
 
 export const SIDEBAR_DEFAULT = 272;
@@ -476,12 +476,13 @@ class AppState {
   private makeSession(term: TermInfo): TermSession {
     const find = () => this.terms.find((x) => x.id === term.id);
     const s = new TermSession(term.id, this.target(term.host), {
-      onState: (state, detail) => {
+      onState: (state) => {
         const t = find();
-        if (t) {
-          t.state = state;
-          t.detail = detail;
-        }
+        if (t) t.state = state;
+      },
+      onLinkHover: (link) => {
+        const t = find();
+        if (t) t.hoveredLink = link;
       },
       onTitle: (title) => {
         const t = find();
@@ -785,6 +786,7 @@ class AppState {
       );
     }
     this.hostConn[host] = conn;
+    return conn.state;
   }
 
   /** Reconnect every waiting terminal of `host` (one attempt round). */

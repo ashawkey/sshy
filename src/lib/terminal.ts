@@ -12,18 +12,10 @@ import { isDark } from "./theme";
 import { ImeInputGuard, keySequence, osc52Text, safeWebUrl } from "./keys";
 import { isPromptLine, osc7Cwd, osc9Cwd, parseSubmittedLine, promptCwd, windowsPromptCwd } from "./command";
 import { findFileCandidates, parseFileUri, resolveFileCandidates, type TerminalLink } from "./filelinks";
-import { tildePath } from "./paths";
+import { MAX_HOST_FAILURES, type HostConn } from "./reconnect";
 import { TerminalSelection } from "./terminalSelection";
 
 export type ConnState = "connecting" | "connected" | "reconnecting" | "exited";
-
-export interface StateDetail {
-  /** Exit code when `exited`. */
-  code?: number;
-  /** When the next reconnect attempt fires (ms epoch), when `reconnecting`. */
-  retryAt?: number;
-  attempt?: number;
-}
 
 export interface FileLinkResolver {
   /** Synchronous cache lookup: undefined = miss, null = missing, FileStat = found. */
@@ -37,7 +29,8 @@ export interface FileLinkResolver {
 }
 
 export interface SessionHooks {
-  onState(s: ConnState, detail: StateDetail): void;
+  onState(s: ConnState): void;
+  onLinkHover(link: TerminalLink | null): void;
   onTitle(t: string): void;
   /** Name of the running command / foreground process (null: none known). */
   onProc(name: string | null): void;
@@ -46,7 +39,7 @@ export interface SessionHooks {
   /** The shell's working directory changed (see `TermSession.workdir`). */
   onWorkdir(dir: string): void;
   /** ssh failed to connect or dropped (exit 255). `healthy`: it had been up a while. */
-  onConnLost(error: string, healthy: boolean): void;
+  onConnLost(error: string, healthy: boolean): HostConn["state"];
   /** ssh has stayed connected long enough to call the connection working. */
   onHealthy(): void;
   /** User pressed Enter while waiting to reconnect. */
@@ -175,9 +168,9 @@ export class TermSession {
   private resizeObs: ResizeObserver;
   private imeGuard: ImeInputGuard;
   private hoveredLink: TerminalLink | null = null;
-  private linkTip: HTMLDivElement;
+  private pendingFile: Promise<TerminalLink | null> | null = null;
+  private filePress: MouseEvent | null = null;
   private linkProvideSeq = 0;
-  private hoverSeq = 0;
   /** Last size sent to the pty, to skip redundant resizes. */
   private sentSize = "";
   /** A program other than the shell owns the terminal (local shells only). */
@@ -204,9 +197,6 @@ export class TermSession {
   ) {
     this.el = document.createElement("div");
     this.el.className = "xterm-host";
-    this.linkTip = document.createElement("div");
-    this.linkTip.className = "term-link-tip";
-    this.el.appendChild(this.linkTip);
     const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono").trim();
     this.term = new Terminal({
       // The Unicode 11 width table is a proposed API.
@@ -225,7 +215,7 @@ export class TermSession {
       linkHandler: {
         allowNonHttpProtocols: true,
         activate: (e, uri) => this.openLink(e, uri),
-        hover: (e, uri) => this.hoverLink(e, uri),
+        hover: (_, uri) => this.hoverLink(uri),
         leave: () => this.leaveLink(),
       },
       theme: terminalTheme(),
@@ -239,7 +229,7 @@ export class TermSession {
     this.term.unicode.activeVersion = "11";
     this.term.loadAddon(
       new WebLinksAddon((e, uri) => this.openLink(e, uri), {
-        hover: (e, uri) => this.hoverLink(e, uri),
+        hover: (_, uri) => this.hoverLink(uri),
         leave: () => this.leaveLink(),
       }),
     );
@@ -331,10 +321,8 @@ export class TermSession {
       this.copyKeyDown = false;
       this.pendingPaste = null;
     });
-    this.el.addEventListener("mouseleave", () => {
-      this.linkProvideSeq++;
-      this.leaveLink();
-    });
+    this.el.addEventListener("mouseleave", () => this.invalidateLinks());
+    this.term.onScroll(() => this.invalidateLinks());
 
     this.resizeObs = new ResizeObserver(() => this.scheduleFit());
     this.resizeObs.observe(this.el);
@@ -349,35 +337,51 @@ export class TermSession {
       void openUrl(url).catch(() => {});
       return;
     }
-    const file = parseFileUri(uri);
-    if (file) void this.activateFilePath(file.path, file.line);
+    if (parseFileUri(uri)) void this.activateFile(e);
   }
 
-  private async activateFilePath(path: string, line?: number) {
-    const cached = this.hooks.fileLinks.peek(path);
-    if (cached !== undefined) {
-      if (cached && !cached.dir) this.hooks.fileLinks.openFile(cached.path, line);
-      return;
-    }
-    const res = await this.hooks.fileLinks.resolve([path]);
-    const st = res?.[0];
-    if (st && !st.dir && !this.disposed) this.hooks.fileLinks.openFile(st.path, line);
+  private attachFileClicks() {
+    // xterm's Linkifier sees presses on the screen. Stop a preview gesture there,
+    // before the outer .xterm extends a selection or reports a click to the PTY.
+    const screen = this.el.querySelector<HTMLElement>(".xterm-screen")!;
+    screen.addEventListener("mousedown", (e) => {
+      this.filePress = null;
+      if (e.button !== 0 || !e.shiftKey || this.activeProfile || this.term.hasSelection()) return;
+      if (this.hoveredLink?.kind !== "file" && !this.pendingFile) return;
+      this.filePress = e;
+      e.preventDefault();
+      e.stopPropagation();
+      this.term.focus();
+    });
+    const cancelDrag = (e: MouseEvent) => {
+      const start = this.filePress;
+      if (start && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) >= 4) this.filePress = null;
+    };
+    screen.addEventListener("mousemove", cancelDrag);
+    screen.addEventListener("mouseup", cancelDrag, true);
   }
 
-  private showLinkTip(e: MouseEvent, label: string) {
-    const rect = this.el.getBoundingClientRect();
-    this.linkTip.textContent = label;
-    this.linkTip.classList.toggle("top", e.clientY > rect.bottom - 44);
-    this.linkTip.classList.add("show");
+  private async activateFile(e: MouseEvent) {
+    const press = this.filePress;
+    this.filePress = null;
+    if (!press || !e.shiftKey || e.button !== 0 || this.term.hasSelection() || this.activeProfile) return;
+    // An OSC 8 link can be clicked before its remote stat has returned.
+    const link = this.hoveredLink ?? (await this.pendingFile);
+    if (link?.kind === "file" && this.visible && !this.disposed) this.hooks.fileLinks.openFile(link.path, link.line);
   }
 
-  private hoverLink(e: MouseEvent, uri: string) {
+  private setHoveredLink(link: TerminalLink | null) {
+    if (link === this.hoveredLink) return;
+    this.hoveredLink = link;
+    this.hooks.onLinkHover(link);
+  }
+
+  private hoverLink(uri: string) {
     if (this.activeProfile) return;
-    const seq = ++this.hoverSeq;
+    this.pendingFile = null;
     const url = safeWebUrl(uri);
     if (url) {
-      this.hoveredLink = { kind: "web", url };
-      this.showLinkTip(e, url);
+      this.setHoveredLink({ kind: "web", url });
       return;
     }
     const file = parseFileUri(uri);
@@ -385,31 +389,28 @@ export class TermSession {
       this.leaveLink();
       return;
     }
-    const cached = this.hooks.fileLinks.peek(file.path);
-    if (cached !== undefined) {
-      if (cached && !cached.dir) this.hoverFileLink(e, cached.path, file.line);
-      else this.leaveLink();
-      return;
-    }
-    this.hoveredLink = null;
-    this.linkTip.classList.remove("show");
-    void this.hooks.fileLinks.resolve([file.path]).then((res) => {
-      if (seq !== this.hoverSeq || this.disposed) return;
+    this.setHoveredLink(null);
+    const pending = this.hooks.fileLinks.resolve([file.path]).then((res): TerminalLink | null => {
       const st = res?.[0];
-      if (st && !st.dir) this.hoverFileLink(e, st.path, file.line);
+      return st && !st.dir ? { kind: "file", path: st.path, line: file.line } : null;
+    });
+    this.pendingFile = pending;
+    void pending.then((link) => {
+      if (this.pendingFile !== pending) return;
+      this.pendingFile = null;
+      this.setHoveredLink(link);
     });
   }
 
-  private hoverFileLink(e: MouseEvent, path: string, line?: number) {
-    this.hoveredLink = { kind: "file", path, ...(line ? { line } : {}) };
-    const display = tildePath(path, this.hooks.fileLinks.home()) + (line ? `:${line}` : "");
-    this.showLinkTip(e, display);
+  private invalidateLinks() {
+    this.linkProvideSeq++;
+    this.leaveLink();
   }
 
   private leaveLink() {
-    this.hoverSeq++;
-    this.hoveredLink = null;
-    this.linkTip.classList.remove("show");
+    this.pendingFile = null;
+    this.filePress = null;
+    this.setHoveredLink(null);
   }
 
   /**
@@ -519,19 +520,15 @@ export class TermSession {
         if (!sc || !ec) continue;
         const endRow = buf.getLine(ec[0]);
         const endWidth = endRow ? (endRow.getCell(ec[1], nullCell)?.getWidth() || 1) : 1;
-        const targetPath = hit.path;
-        const targetLine = cand.line;
+        const link: TerminalLink = { kind: "file", path: hit.path, line: cand.line };
         links.push({
           text: cand.text,
           range: {
             start: { x: sc[1] + 1, y: sc[0] + 1 },
             end: { x: ec[1] + endWidth, y: ec[0] + 1 },
           },
-          activate: (e) => {
-            if (e.button !== 0 || this.term.hasSelection() || this.activeProfile) return;
-            this.hooks.fileLinks.openFile(targetPath, targetLine);
-          },
-          hover: (e) => this.hoverFileLink(e, targetPath, targetLine),
+          activate: (e) => void this.activateFile(e),
+          hover: () => this.setHoveredLink(link),
           leave: () => this.leaveLink(),
         });
       }
@@ -693,6 +690,7 @@ export class TermSession {
     if (this.opened) return;
     this.term.open(this.el);
     this.opened = true;
+    this.attachFileClicks();
     this.attachImeGuard();
     if (this.visible) this.enableWebgl();
     // Glyph metrics can change once the monospace font finishes loading.
@@ -758,11 +756,12 @@ export class TermSession {
   setVisible(visible: boolean) {
     if (this.visible === visible) return;
     this.visible = visible;
-    if (!visible) this.pendingPaste = null;
     if (visible) {
       this.enableWebgl();
       this.fitNow();
     } else {
+      this.pendingPaste = null;
+      this.invalidateLinks();
       this.disableWebgl();
     }
   }
@@ -897,9 +896,9 @@ export class TermSession {
     return this.serializer.serialize({ scrollback: HISTORY_ROWS, excludeAltBuffer: true, excludeModes: true });
   }
 
-  private setState(s: ConnState, detail: StateDetail = {}) {
+  private setState(s: ConnState) {
     this.state = s;
-    this.hooks.onState(s, detail);
+    this.hooks.onState(s);
   }
 
   async connect() {
@@ -968,6 +967,8 @@ export class TermSession {
     this.connectedAt = 0;
     this.setCmd(null);
     if (!this.isSsh) this.hooks.onProc(null);
+    // Return to the normal buffer before writing the only manual retry prompt.
+    this.drainOutput();
 
     // ssh exits with 255 on connection errors / dropped connections; any
     // other code is the remote shell's own exit status (user typed `exit`).
@@ -977,13 +978,21 @@ export class TermSession {
       this.term.write("\r\n" + warn(`[connection lost${error ? `: ${error}` : ""}]`) + "\r\n");
       // The host's reconnect schedule (shared by its tabs) decides when to retry.
       this.setState("reconnecting");
-      this.hooks.onConnLost(error, uptime > HEALTHY_AFTER);
+      if (this.hooks.onConnLost(error, uptime > HEALTHY_AFTER) === "failed") {
+        this.writeExitPrompt(`stopped after ${MAX_HOST_FAILURES} retries`);
+      }
     } else {
       const what = this.isSsh ? "session closed" : "process exited";
-      this.term.write("\r\n" + dim(`[${what} with code ${code} — press Enter to ${this.isSsh ? "reconnect" : "restart"}]`) + "\r\n");
-      this.setState("exited", { code });
+      this.term.write("\r\n");
+      this.writeExitPrompt(`${what} with code ${code}`);
+      this.setState("exited");
     }
     this.dirty = true;
+  }
+
+  private writeExitPrompt(reason: string) {
+    const action = this.isSsh ? "reconnect" : "restart";
+    this.term.write(`[${reason} — press Enter to ${action}]\r\n`, () => this.term.scrollToBottom());
   }
 
   /** Reconnect / restart right away. */

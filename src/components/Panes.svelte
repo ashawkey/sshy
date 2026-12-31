@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app, LOCAL, MAX_HOST_FAILURES } from "../lib/app.svelte";
+  import { app, MAX_HOST_FAILURES } from "../lib/app.svelte";
   import { dividers, paneRects, type Divider, type Rect } from "../lib/layout";
   import Icon from "./Icon.svelte";
   import SearchBar from "./SearchBar.svelte";
@@ -24,12 +24,6 @@
   function reconnect(host: string) {
     app.reconnectHost(host);
     if (app.focused) app.sessions.get(app.focused)?.focus();
-  }
-
-  function retry(id: string) {
-    const s = app.sessions.get(id);
-    s?.retryNow();
-    s?.focus();
   }
 
   function startResize(e: PointerEvent, d: Divider) {
@@ -92,44 +86,24 @@
       {/if}
       {#if t.state === "reconnecting"}
         {@const conn = app.hostConn[t.host]}
-        {#if conn?.state === "failed"}
-          <div class="conn-card failed" role="alert">
-            <div class="conn-title"><span class="dot error"></span>Can't connect to {t.host}</div>
-            {#if conn.error}<div class="conn-error mono">{conn.error}</div>{/if}
-            <div class="conn-note">Stopped after {MAX_HOST_FAILURES} retries.</div>
-            <button class="btn primary small" onclick={() => reconnect(t.host)}>
-              <Icon name="restart" size={13} />Reconnect
-            </button>
-          </div>
-        {:else}
-          {@const left = conn?.retryAt ? Math.max(0, Math.ceil((conn.retryAt - now) / 1000)) : 0}
+        {#if conn?.state === "retrying"}
+          {@const left = conn.retryAt ? Math.max(0, Math.ceil((conn.retryAt - now) / 1000)) : 0}
           <div class="conn-card" role="status">
             <div class="conn-title">
               <span class="spinner"></span>
               {#if left > 0}
                 Reconnecting in {left}s
-                <span class="conn-note">· retry {conn!.failures} of {MAX_HOST_FAILURES}</span>
+                <span class="conn-note">· retry {conn.failures} of {MAX_HOST_FAILURES}</span>
               {:else}
                 Reconnecting…
               {/if}
             </div>
-            {#if conn?.error}<div class="conn-error mono">{conn.error}</div>{/if}
+            {#if conn.error}<div class="conn-error mono">{conn.error}</div>{/if}
             {#if left > 0}
               <button class="link" onclick={() => reconnect(t.host)}>Reconnect now</button>
             {/if}
           </div>
         {/if}
-      {:else if t.state === "exited"}
-        <div class="term-exited">
-          <span>
-            {t.host === LOCAL ? "Process exited" : "Session closed"}{t.detail?.code != null
-              ? ` with code ${t.detail.code}`
-              : ""}
-          </span>
-          <button class="btn small" onclick={() => retry(t.id)}>
-            <Icon name="restart" size={13} />{t.host === LOCAL ? "Restart" : "Reconnect"}
-          </button>
-        </div>
       {/if}
       {#if drop}
         <div class="drop-preview {drop}" aria-hidden="true"></div>
@@ -273,26 +247,11 @@
     color: var(--text);
     font-size: 12.5px;
   }
-  .conn-card.failed {
-    top: 50%;
-    left: 50%;
-    right: auto;
-    transform: translate(-50%, -50%);
-    align-items: center;
-    text-align: center;
-    gap: 8px;
-    padding: 18px 22px;
-    border-radius: 16px;
-    box-shadow: var(--shadow-lg);
-  }
   .conn-title {
     display: flex;
     align-items: center;
     gap: 8px;
     font-weight: 600;
-  }
-  .failed .conn-title {
-    font-size: 14px;
   }
   .conn-error {
     color: var(--red);
@@ -329,29 +288,5 @@
   }
   .link:hover {
     background: var(--accent-soft);
-  }
-  .term-exited {
-    position: absolute;
-    z-index: 5;
-    left: 50%;
-    bottom: 14px;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 6px 6px 14px;
-    border-radius: 12px;
-    background: var(--glass-strong);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--shadow);
-    color: var(--text-2);
-    font-size: 12.5px;
-    white-space: nowrap;
-  }
-  .btn.small {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12.5px;
-    gap: 5px;
   }
 </style>
